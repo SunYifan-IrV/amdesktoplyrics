@@ -1,0 +1,12 @@
+# M1: Windows SMTC 监听（推荐 Python 3.13）
+winrt-runtime>=3.0.0
+winrt-Windows.Media.Control>=3.0.0
+winrt-Windows.Foundation>=3.0.0
+winrt-Windows.Foundation.Collections>=3.0.0
+
+# M2: 歌词拉取 / 翻译
+httpx>=0.27.0
+python-dotenv>=1.0.0
+
+# M3: 桌面悬浮窗 UI
+PySide6>=6.7.0

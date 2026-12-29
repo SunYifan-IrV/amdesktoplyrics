@@ -1,0 +1,239 @@
+"""Apple Music 伴生桌面歌词挂件主入口（M3）。
+
+用法：
+  py -3.13 main.py                # 正常启动桌面悬浮歌词与系统托盘
+  py -3.13 main.py --apple-only   # 仅监听 Apple Music
+  py -3.13 main.py --no-netease   # 禁用网易云翻译补全（仅用 LRCLIB / LLM）
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import threading
+from typing import Optional
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QApplication
+
+from lyrics_provider import LyricDocument, LyricsProvider
+from media_listener import SMTCListener, TrackState
+from overlay_ui import LyricsOverlay
+from translator import BatchTranslator
+
+
+class LyricsController(QObject):
+    """在后台线程运行 SMTC 监听与歌词拉取，通过 Qt Signal 安全更新 UI。"""
+
+    lyrics_updated = Signal(str, str)
+    status_notified = Signal(str, str)
+
+    def __init__(
+        self,
+        apple_music_only: bool = False,
+        enable_netease: bool = True,
+    ) -> None:
+        super().__init__()
+        self.listener = SMTCListener(
+            apple_music_only=apple_music_only,
+            poll_interval=0.2,
+        )
+        self.provider = LyricsProvider(
+            enable_netease_translation=enable_netease,
+        )
+        self.translator = BatchTranslator()
+
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._current_track_key: Optional[tuple[str, str, str]] = None
+        self._current_state: Optional[TrackState] = None
+        self._current_doc: Optional[LyricDocument] = None
+        self._last_displayed: tuple[str, str] = ("", "")
+        self._lock = threading.Lock()
+        self._fetching_key: Optional[tuple[str, str, str]] = None
+        self._translating_key: Optional[str] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def _emit_lyrics(self, primary: str, secondary: str = "") -> None:
+        pair = (primary, secondary)
+        if pair != self._last_displayed:
+            self._last_displayed = pair
+            self.lyrics_updated.emit(primary, secondary)
+
+    def request_rematch(self) -> None:
+        with self._lock:
+            state = self._current_state
+        if state is None:
+            self.status_notified.emit("桌面歌词", "当前没有检测到正在播放的歌曲。")
+            return
+        self._start_fetch_thread(state, force_refresh=True)
+
+    def request_llm_translate(self) -> None:
+        if not self.translator.is_available:
+            self.status_notified.emit("桌面歌词", "未检测到 .env 中的 LLM_API_KEY。")
+            return
+        with self._lock:
+            doc = self._current_doc
+        if doc is None or not doc.lines:
+            self.status_notified.emit("桌面歌词", "当前歌曲没有可翻译的时间轴歌词。")
+            return
+        self._start_llm_translate_thread(doc)
+
+    def _start_fetch_thread(self, state: TrackState, force_refresh: bool = False) -> None:
+        if not force_refresh and self._fetching_key == state.track_key:
+            return
+        self._fetching_key = state.track_key
+
+        def worker() -> None:
+            try:
+                doc = self.provider.fetch(
+                    title=state.title,
+                    artist=state.artist,
+                    album=state.album,
+                    duration=state.duration,
+                    force_refresh=force_refresh,
+                )
+            finally:
+                if self._fetching_key == state.track_key:
+                    self._fetching_key = None
+
+            with self._lock:
+                # 若等待期间已切歌则丢弃过期结果
+                if self._current_track_key != state.track_key:
+                    return
+                self._current_doc = doc
+
+            if force_refresh:
+                msg = (
+                    f"已重新匹配《{state.title}》({len(doc.lines)} 行)"
+                    if doc and doc.lines
+                    else f"未找到《{state.title}》的同步歌词"
+                )
+                self.status_notified.emit("重新匹配完成", msg)
+
+            # 若有歌词但无翻译且配置了 LLM，自动在后台补全一次批量翻译
+            if (
+                doc is not None
+                and doc.lines
+                and not any(line.translation for line in doc.lines)
+                and self.translator.is_available
+            ):
+                self._start_llm_translate_thread(doc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_llm_translate_thread(self, doc: LyricDocument) -> None:
+        if self._translating_key == doc.track_key:
+            return
+        self._translating_key = doc.track_key
+
+        def worker() -> None:
+            try:
+                texts = [line.text for line in doc.lines]
+                translated = self.translator.translate_lines(
+                    texts,
+                    title=doc.title,
+                    artist=doc.artist,
+                )
+                if not translated:
+                    return
+                for line, trans in zip(doc.lines, translated):
+                    line.translation = trans
+                doc.translation_source = f"llm:{self.translator.config.model}"
+                self.provider.cache.save_translations(
+                    doc.track_key,
+                    translated,
+                    source=doc.translation_source,
+                )
+                self.status_notified.emit(
+                    "LLM 翻译完成",
+                    f"《{doc.title}》已翻译并写入本地缓存",
+                )
+            finally:
+                if self._translating_key == doc.track_key:
+                    self._translating_key = None
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_loop(self) -> None:
+        asyncio.run(self._async_loop())
+
+    async def _async_loop(self) -> None:
+        while not self._stop_event.is_set():
+            state = await self.listener.get_state()
+            if state is None:
+                with self._lock:
+                    self._current_state = None
+                    self._current_track_key = None
+                    self._current_doc = None
+                self._emit_lyrics("♪ 等待 Apple Music 播放...", "")
+                await asyncio.sleep(0.5)
+                continue
+
+            track_changed = False
+            with self._lock:
+                self._current_state = state
+                if state.track_key != self._current_track_key:
+                    self._current_track_key = state.track_key
+                    self._current_doc = None
+                    track_changed = True
+                doc = self._current_doc
+
+            if track_changed:
+                self._emit_lyrics(f"♪ {state.title}", state.artist)
+                self._start_fetch_thread(state, force_refresh=False)
+            elif doc is not None and doc.lines:
+                line = doc.get_line_at(state.position)
+                if line is None:
+                    self._emit_lyrics(f"♪ {state.title}", state.artist)
+                else:
+                    self._emit_lyrics(line.text, line.translation)
+            elif doc is not None and not doc.lines:
+                self._emit_lyrics(f"{state.title} - {state.artist}", "（纯文本歌词，无时间轴）")
+
+            await asyncio.sleep(0.12)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Apple Music 伴生桌面歌词挂件")
+    parser.add_argument("--apple-only", action="store_true", help="仅监听 Apple Music")
+    parser.add_argument("--no-netease", action="store_true", help="禁用网易云翻译补全")
+    args = parser.parse_args()
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
+    controller = LyricsController(
+        apple_music_only=args.apple_only,
+        enable_netease=not args.no_netease,
+    )
+    overlay = LyricsOverlay(llm_available=controller.translator.is_available)
+
+    controller.lyrics_updated.connect(overlay.set_lyrics)
+    controller.status_notified.connect(overlay.show_tray_message)
+    overlay.rematch_requested.connect(controller.request_rematch)
+    overlay.llm_translate_requested.connect(controller.request_llm_translate)
+    overlay.quit_requested.connect(app.quit)
+
+    app.aboutToQuit.connect(controller.stop)
+
+    overlay.show()
+    controller.start()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

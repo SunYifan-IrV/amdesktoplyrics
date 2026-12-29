@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local secrets & runtime state
+.env
+config.json
+lyrics_cache.db
+lyrics_cache.db-journal
+lyrics_cache.db-wal
+*.log
+
+# User local lyrics (keep directory via .gitkeep)
+local_lyrics/*.lrc
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
