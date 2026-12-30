@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -24,6 +26,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QIcon,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -127,16 +130,42 @@ def save_ui_config(config: dict) -> None:
 
 
 class OutlinedLabel(QLabel):
-    """带柔和描边的透明歌词标签，在浅色/深色壁纸上都清晰可读。"""
+    """带柔和阴影、描边与卡拉 OK 逐字羽化扫光 + 呼吸感的透明歌词标签。"""
 
-    def __init__(self, text: str = "", color: str = "#FFFFFF", parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        color: str = "#FFFFFF",
+        parent: Optional[QWidget] = None,
+        enable_sweep: bool = False,
+    ) -> None:
         super().__init__(text, parent)
         self._text_color = QColor(color)
-        self._outline_color = QColor(0, 0, 0, 215)
+        self._unplayed_color = QColor(255, 255, 255, 118)
+        self._outline_color = QColor(0, 0, 0, 210)
         self._shadow_color = QColor(0, 0, 0, 145)
+        self._enable_sweep = enable_sweep
+        self._progress: float = -1.0  # < 0 表示关闭扫光，直接纯色绘制
+        self._is_playing: bool = False
+        self._breath_phase: float = 0.0
+        self._fade_alpha: float = 1.0
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def set_progress(self, progress: float, is_playing: bool) -> None:
+        self._progress = progress
+        self._is_playing = is_playing
+        self.update()
+
+    def set_breath_phase(self, phase: float) -> None:
+        self._breath_phase = phase
+        if self._enable_sweep and 0.0 <= self._progress <= 1.0:
+            self.update()
+
+    def set_fade_alpha(self, alpha: float) -> None:
+        self._fade_alpha = max(0.0, min(1.0, alpha))
+        self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         text = self.text()
@@ -145,16 +174,18 @@ class OutlinedLabel(QLabel):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        if self._fade_alpha < 0.999:
+            painter.setOpacity(self._fade_alpha)
 
         font = self.font()
         painter.setFont(font)
         fm = QFontMetrics(font)
         rect = self.contentsRect().adjusted(8, 3, -8, -3)
 
-        # 使用 drawText 简化绘制：柔和阴影 + 细描边 + 正文（避免 QGraphicsDropShadowEffect 越界）
         elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
         flags = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine)
 
+        # 1) 柔和阴影 + 4 方向细描边（严格限制在控件矩形内，避免 Windows 分层窗口报错）
         painter.setPen(self._shadow_color)
         painter.drawText(rect.translated(1, 2), flags, elided)
 
@@ -162,7 +193,73 @@ class OutlinedLabel(QLabel):
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             painter.drawText(rect.translated(dx, dy), flags, elided)
 
-        painter.setPen(self._text_color)
+        # 2) 普通纯色模式（副行翻译 / 等待提示 / 暂停未开始）
+        if not (self._enable_sweep and 0.0 <= self._progress <= 1.0):
+            painter.setPen(self._text_color)
+            painter.drawText(rect, flags, elided)
+            painter.end()
+            return
+
+        # 3) 逐字羽化渐变扫光 + 呼吸光晕
+        text_width = max(1, fm.horizontalAdvance(elided))
+        text_left = rect.x() + (rect.width() - text_width) / 2.0
+        text_right = text_left + text_width
+
+        # 未唱底色（半透明灰白）
+        painter.setPen(self._unplayed_color)
+        painter.drawText(rect, flags, elided)
+
+        # 随时间轻微呼吸的羽化宽度和光晕强度（暂停时稳定保持在当前位置）
+        breath = 0.5 + 0.5 * math.sin(self._breath_phase) if self._is_playing else 0.35
+        feather = min(text_width * 0.28, max(22.0, font.pointSizeF() * (1.45 + 0.55 * breath)))
+
+        # 进度头从左边缘平滑扫到右边缘（把羽化带考虑进去，0% 全灰、100% 全亮白）
+        sweep_x = text_left + (text_width + feather) * self._progress
+
+        # 极轻柔的前沿光晕（用裁剪矩形内叠加一层淡白发光，不越界）
+        if self._is_playing and 0.02 < self._progress < 0.99:
+            glow_alpha = int(38 + 42 * breath)
+            glow_grad = QLinearGradient(text_left, 0, text_right, 0)
+            stop_center = max(0.0, min(1.0, (sweep_x - feather * 0.45 - text_left) / text_width))
+            stop_span = max(0.02, min(0.22, (feather * 1.15) / text_width))
+            glow_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+            if stop_center - stop_span > 0.0:
+                glow_grad.setColorAt(stop_center - stop_span, QColor(255, 255, 255, 0))
+            glow_grad.setColorAt(stop_center, QColor(255, 255, 255, glow_alpha))
+            if stop_center + stop_span < 1.0:
+                glow_grad.setColorAt(stop_center + stop_span, QColor(255, 255, 255, 0))
+            glow_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setPen(QPen(glow_grad, 0))
+            painter.drawText(rect.translated(0, -1), flags, elided)
+            painter.drawText(rect.translated(0, 1), flags, elided)
+
+        # 主扫光填充（已唱亮白 -> 羽化渐变 -> 未唱透明）
+        fill_grad = QLinearGradient(text_left, 0, text_right, 0)
+        solid_end = (sweep_x - feather - text_left) / text_width
+        fade_end = (sweep_x - text_left) / text_width
+
+        if fade_end <= 0.0:
+            painter.end()
+            return
+
+        if solid_end >= 1.0:
+            painter.setPen(self._text_color)
+            painter.drawText(rect, flags, elided)
+            painter.end()
+            return
+
+        solid_clamped = max(0.0, min(1.0, solid_end))
+        fade_clamped = max(solid_clamped, min(1.0, fade_end))
+
+        fill_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
+        if solid_clamped > 0.0:
+            fill_grad.setColorAt(solid_clamped, QColor(255, 255, 255, 255))
+        if fade_clamped > solid_clamped:
+            fill_grad.setColorAt(fade_clamped, QColor(255, 255, 255, 0))
+        if fade_clamped < 1.0:
+            fill_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+
+        painter.setPen(QPen(fill_grad, 0))
         painter.drawText(rect, flags, elided)
         painter.end()
 
@@ -194,9 +291,32 @@ class LyricsOverlay(QWidget):
         self._setup_window()
         self._setup_ui()
         self._setup_tray()
+        self._setup_breath_timer()
         self._apply_font_size()
         self._apply_position()
         self.set_locked(self._locked, save=False)
+
+    def _setup_breath_timer(self) -> None:
+        self._anim_start = time.monotonic()
+        self._secondary_fade_start: float = 0.0
+        self._breath_timer = QTimer(self)
+        self._breath_timer.setInterval(33)  # ~30 FPS 丝滑呼吸感
+        self._breath_timer.timeout.connect(self._on_breath_tick)
+        self._breath_timer.start()
+
+    def _on_breath_tick(self) -> None:
+        now = time.monotonic()
+        phase = (now - self._anim_start) * 2.8
+        self.primary_label.set_breath_phase(phase)
+
+        # 副行翻译切句时柔和淡入（160ms）
+        if self._secondary_fade_start > 0.0:
+            elapsed = now - self._secondary_fade_start
+            if elapsed >= 0.16:
+                self._secondary_fade_start = 0.0
+                self.secondary_label.set_fade_alpha(1.0)
+            else:
+                self.secondary_label.set_fade_alpha(0.35 + 0.65 * (elapsed / 0.16))
 
     def _setup_window(self) -> None:
         self.setWindowTitle("Apple Music 桌面歌词")
@@ -276,13 +396,15 @@ class LyricsOverlay(QWidget):
         self.toolbar.setVisible(False)
         root.addWidget(self.toolbar)
 
-        # 主歌词（原文）
-        self.primary_label = OutlinedLabel("♪ 等待 Apple Music 播放...", "#FFFFFF", self)
+        # 主歌词（原文，启用逐字羽化扫光与呼吸感）
+        self.primary_label = OutlinedLabel(
+            "♪ 等待 Apple Music 播放...", "#FFFFFF", self, enable_sweep=True
+        )
         self.primary_label.setMinimumHeight(42)
         root.addWidget(self.primary_label)
 
         # 副歌词（中文翻译）
-        self.secondary_label = OutlinedLabel("", "#F5F5F7", self)
+        self.secondary_label = OutlinedLabel("", "#F5F5F7", self, enable_sweep=False)
         self.secondary_label.setMinimumHeight(30)
         self.secondary_label.setVisible(self._show_translation)
         root.addWidget(self.secondary_label)
@@ -435,8 +557,17 @@ class LyricsOverlay(QWidget):
             self.primary_label.update()
         if self.secondary_label.text() != secondary:
             self.secondary_label.setText(secondary)
+            if secondary:
+                self._secondary_fade_start = time.monotonic()
+                self.secondary_label.set_fade_alpha(0.35)
+            else:
+                self._secondary_fade_start = 0.0
+                self.secondary_label.set_fade_alpha(1.0)
             self.secondary_label.update()
         self.secondary_label.setVisible(self._show_translation and bool(secondary))
+
+    def set_lyric_progress(self, progress: float, is_playing: bool) -> None:
+        self.primary_label.set_progress(progress, is_playing)
 
     def show_tray_message(self, title: str, message: str) -> None:
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 2500)

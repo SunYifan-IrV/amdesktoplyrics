@@ -27,6 +27,7 @@ class LyricsController(QObject):
     """在后台线程运行 SMTC 监听与歌词拉取，通过 Qt Signal 安全更新 UI。"""
 
     lyrics_updated = Signal(str, str)
+    progress_updated = Signal(float, bool)
     source_updated = Signal(str)
     status_notified = Signal(str, str)
 
@@ -193,6 +194,7 @@ class LyricsController(QObject):
                     self._current_doc = None
                 self._emit_source("")
                 self._emit_lyrics("♪ 等待 Apple Music 播放...", "")
+                self.progress_updated.emit(-1.0, False)
                 await asyncio.sleep(0.5)
                 continue
 
@@ -206,6 +208,7 @@ class LyricsController(QObject):
                     "当前浏览器未上报歌曲信息",
                     "请检查网页版 Apple Music 或换用 Chrome / Edge / 桌面版",
                 )
+                self.progress_updated.emit(-1.0, False)
                 await asyncio.sleep(0.5)
                 continue
 
@@ -220,17 +223,36 @@ class LyricsController(QObject):
 
             if track_changed:
                 self._emit_lyrics(f"♪ {state.title}", state.artist)
+                self.progress_updated.emit(-1.0, False)
                 self._start_fetch_thread(state, force_refresh=False)
             elif doc is not None and doc.lines:
-                line = doc.get_line_at(state.position)
-                if line is None:
+                idx = doc.get_line_index(state.position)
+                if idx < 0:
                     self._emit_lyrics(f"♪ {state.title}", state.artist)
+                    self.progress_updated.emit(-1.0, False)
                 else:
+                    line = doc.lines[idx]
                     self._emit_lyrics(line.text, line.translation)
+
+                    # 估算当前句的人声演唱时长（避免间奏/结尾拖太久）
+                    if idx + 1 < len(doc.lines):
+                        gap = max(0.8, doc.lines[idx + 1].time_sec - line.time_sec)
+                    elif state.duration > line.time_sec:
+                        gap = max(0.8, state.duration - line.time_sec)
+                    else:
+                        gap = 4.0
+                    est_dur = max(1.5, len(line.text.strip()) * 0.32)
+                    effective_dur = min(gap, max(2.2, est_dur))
+                    progress = max(
+                        0.0,
+                        min(1.0, (state.position - line.time_sec) / effective_dur),
+                    )
+                    self.progress_updated.emit(progress, state.is_playing)
             elif doc is not None and not doc.lines:
                 self._emit_lyrics(f"{state.title} - {state.artist}", "（纯文本歌词，无时间轴）")
+                self.progress_updated.emit(-1.0, False)
 
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.05)
 
 
 def main() -> int:
@@ -252,6 +274,7 @@ def main() -> int:
     )
 
     controller.lyrics_updated.connect(overlay.set_lyrics)
+    controller.progress_updated.connect(overlay.set_lyric_progress)
     controller.source_updated.connect(overlay.set_source_label)
     controller.status_notified.connect(overlay.show_tray_message)
     overlay.rematch_requested.connect(controller.request_rematch)
