@@ -200,6 +200,7 @@ class OutlinedLabel(QLabel):
         self._text_color = QColor(color)
         self._enable_sweep = enable_sweep
         self._progress: float = -1.0  # < 0 表示关闭扫光，直接纯色绘制
+        self._interlude_progress: float = -1.0  # >= 0 表示前奏/间奏三点呼吸倒计时
         self._is_playing: bool = False
         self._breath_phase: float = 0.0
         self._fade_alpha: float = 1.0
@@ -240,9 +241,20 @@ class OutlinedLabel(QLabel):
             self._is_playing = is_playing
             self.update()
 
+    def set_interlude_progress(self, progress: float, is_playing: bool) -> None:
+        if (
+            abs(progress - self._interlude_progress) > 0.0005
+            or is_playing != self._is_playing
+        ):
+            self._interlude_progress = progress
+            self._is_playing = is_playing
+            self.update()
+
     def set_breath_phase(self, phase: float) -> None:
         self._breath_phase = phase
-        if self._enable_sweep and self._is_playing and 0.0 <= self._progress <= 1.0:
+        if self._enable_sweep and self._is_playing and (
+            0.0 <= self._progress <= 1.0 or 0.0 <= self._interlude_progress <= 1.0
+        ):
             self.update()
 
     def set_fade_alpha(self, alpha: float) -> None:
@@ -305,7 +317,66 @@ class OutlinedLabel(QLabel):
             blur_scale=3,
         )
 
+    def _paint_interlude_dots(self, painter: QPainter) -> None:
+        """绘制 Apple Music 风格前奏/间奏三点呼吸倒计时（从左到右逐个平滑淡出）。"""
+        rect = QRectF(self.contentsRect())
+        cx = rect.center().x()
+        cy = rect.center().y()
+        base_r = max(4.2, min(11.0, self.font().pointSizeF() * 0.24))
+        spacing = base_r * 3.9
+        progress = max(0.0, min(1.0, self._interlude_progress))
+
+        for i in range(3):
+            seg_start = i / 3.0
+            seg_end = (i + 1) / 3.0
+            # 该圆点的消失进度：0 = 完全显示，1 = 完全消失
+            if progress <= seg_start:
+                fade_out = 0.0
+            elif progress >= seg_end:
+                fade_out = 1.0
+            else:
+                t = (progress - seg_start) / (seg_end - seg_start)
+                fade_out = t * t * (3.0 - 2.0 * t)  # smoothstep
+
+            remain = 1.0 - fade_out
+            if remain <= 0.01:
+                continue
+
+            # 柔和波浪呼吸（暂停时稳定保持）
+            if self._is_playing:
+                breath = 0.5 + 0.5 * math.sin(self._breath_phase * 1.15 - i * 0.85)
+            else:
+                breath = 0.5
+
+            scale = (0.35 + 0.65 * remain) * (0.90 + 0.16 * breath)
+            r = base_r * scale
+            alpha = int(round((155 + 95 * breath) * remain))
+            dx = (i - 1) * spacing
+            lift = -1.5 * breath * remain if self._is_playing else 0.0
+            dot_center = QPointF(cx + dx, cy + lift)
+
+            # 柔和扩散阴影（零硬黑边）
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, int(round(alpha * 0.24))))
+            painter.drawEllipse(dot_center + QPointF(0.0, 2.2), r * 1.35, r * 1.35)
+
+            # 轻微外柔光
+            painter.setBrush(QColor(255, 255, 255, int(round(alpha * 0.18 * breath))))
+            painter.drawEllipse(dot_center, r * 1.45, r * 1.45)
+
+            # 主圆点
+            painter.setBrush(QColor(255, 255, 255, alpha))
+            painter.drawEllipse(dot_center, r, r)
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
+        # 前奏/间奏三点呼吸倒计时模式
+        if self._enable_sweep and 0.0 <= self._interlude_progress <= 1.0:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._paint_interlude_dots(painter)
+            painter.end()
+            return
+
         text = self.text()
         if not text:
             return
@@ -689,6 +760,9 @@ class LyricsOverlay(QWidget):
 
     def set_lyric_progress(self, progress: float, is_playing: bool) -> None:
         self.primary_label.set_progress(progress, is_playing)
+
+    def set_interlude_progress(self, progress: float, is_playing: bool) -> None:
+        self.primary_label.set_interlude_progress(progress, is_playing)
 
     def show_tray_message(self, title: str, message: str) -> None:
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 2500)
