@@ -19,13 +19,14 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
     QFont,
-    QFontMetrics,
+    QFontMetricsF,
     QIcon,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -133,8 +134,60 @@ def save_ui_config(config: dict) -> None:
         pass
 
 
+def _make_soft_shadow_image(
+    size_w: int,
+    size_h: int,
+    full_path: QPainterPath,
+    opacity: float = 0.52,
+    blur_scale: int = 3,
+) -> QImage:
+    """用离屏降采样+双线性升采样生成柔和扩散阴影（零硬黑边、零额外依赖、极快）。"""
+    img = QImage(max(1, size_w), max(1, size_h), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setOpacity(opacity)
+    p.fillPath(full_path, QColor(0, 0, 0, 255))
+    p.end()
+
+    # 两次双线性降采样→升采样形成柔和扩散光晕，类似 CSS text-shadow: 0 4px 16px rgba(0,0,0,.45)
+    small_w = max(1, size_w // blur_scale)
+    small_h = max(1, size_h // blur_scale)
+    blurred = img.scaled(
+        small_w,
+        small_h,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    ).scaled(
+        size_w,
+        size_h,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    # 轻微二次柔化让边缘更干净通透
+    small_w2 = max(1, size_w // max(2, blur_scale - 1))
+    small_h2 = max(1, size_h // max(2, blur_scale - 1))
+    blurred = blurred.scaled(
+        small_w2,
+        small_h2,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    ).scaled(
+        size_w,
+        size_h,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    return blurred
+
+
 class OutlinedLabel(QLabel):
-    """带柔和阴影、描边与卡拉 OK 逐字羽化扫光 + 呼吸感的透明歌词标签。"""
+    """参考 Apple Music / LyricGlow / AMLL 设计的歌词标签：
+    - 切句时预缓存矢量 QPainterPath 与柔和扩散阴影（无丑陋硬黑边）
+    - 每帧以纯浮点变换 fillPath()，彻底消除 DirectWrite 整数像素抖动与卡顿
+    - 支持 60 FPS 逐字羽化填充、光波缩放、轻微上浮与呼吸微光
+    """
 
     def __init__(
         self,
@@ -145,91 +198,93 @@ class OutlinedLabel(QLabel):
     ) -> None:
         super().__init__(text, parent)
         self._text_color = QColor(color)
-        self._unplayed_color = QColor(255, 255, 255, 118)
-        self._outline_color = QColor(0, 0, 0, 210)
-        self._shadow_color = QColor(0, 0, 0, 145)
         self._enable_sweep = enable_sweep
         self._progress: float = -1.0  # < 0 表示关闭扫光，直接纯色绘制
         self._is_playing: bool = False
         self._breath_phase: float = 0.0
         self._fade_alpha: float = 1.0
+
+        # 缓存状态（仅在文本、字号或尺寸变化时重建）
+        self._cache_key: Optional[tuple[str, str, float, int, int]] = None
+        self._elided: str = ""
+        self._text_left: float = 0.0
+        self._text_width: float = 1.0
+        self._center_y: float = 0.0
+        self._full_path: QPainterPath = QPainterPath()
+        self._glyph_items: list[tuple[float, QPainterPath]] = []  # (char_cx, path)
+        self._shadow_img: Optional[QImage] = None
+
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
+    def _invalidate_cache(self) -> None:
+        self._cache_key = None
+
+    def setText(self, text: str) -> None:  # type: ignore[override]
+        if self.text() != text:
+            super().setText(text)
+            self._invalidate_cache()
+
+    def setFont(self, font: QFont) -> None:  # type: ignore[override]
+        super().setFont(font)
+        self._invalidate_cache()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._invalidate_cache()
+
     def set_progress(self, progress: float, is_playing: bool) -> None:
-        self._progress = progress
-        self._is_playing = is_playing
-        self.update()
+        if abs(progress - self._progress) > 0.0005 or is_playing != self._is_playing:
+            self._progress = progress
+            self._is_playing = is_playing
+            self.update()
 
     def set_breath_phase(self, phase: float) -> None:
         self._breath_phase = phase
-        if self._enable_sweep and 0.0 <= self._progress <= 1.0:
+        if self._enable_sweep and self._is_playing and 0.0 <= self._progress <= 1.0:
             self.update()
 
     def set_fade_alpha(self, alpha: float) -> None:
         self._fade_alpha = max(0.0, min(1.0, alpha))
         self.update()
 
-    def paintEvent(self, event) -> None:  # type: ignore[override]
+    def _ensure_cache(self) -> None:
         text = self.text()
-        if not text:
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        if self._fade_alpha < 0.999:
-            painter.setOpacity(self._fade_alpha)
-
         font = self.font()
-        painter.setFont(font)
-        fm = QFontMetrics(font)
-        rect = self.contentsRect().adjusted(8, 3, -8, -3)
+        w = max(1, self.width())
+        h = max(1, self.height())
+        key = (text, font.family(), float(font.pointSizeF()), w, h)
+        if key == self._cache_key:
+            return
+        self._cache_key = key
 
-        elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
-        flags = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine)
-
-        # 1) 柔和阴影 + 4 方向细描边（严格限制在控件矩形内，避免 Windows 分层窗口报错）
-        painter.setPen(self._shadow_color)
-        painter.drawText(rect.translated(1, 2), flags, elided)
-
-        painter.setPen(QPen(self._outline_color, 1))
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            painter.drawText(rect.translated(dx, dy), flags, elided)
-
-        # 2) 普通纯色模式（副行翻译 / 等待提示 / 暂停未开始）
-        if not (self._enable_sweep and 0.0 <= self._progress <= 1.0):
-            painter.setPen(self._text_color)
-            painter.drawText(rect, flags, elided)
-            painter.end()
+        self._glyph_items = []
+        self._full_path = QPainterPath()
+        self._shadow_img = None
+        if not text:
+            self._elided = ""
             return
 
-        # 3) 光波起伏：逐字亚像素缩放 + 轻微上浮 + 羽化渐变填充 + 呼吸光晕
-        text_width = max(1, fm.horizontalAdvance(elided))
+        fm = QFontMetricsF(font)
+        rect = QRectF(self.contentsRect()).adjusted(12.0, 4.0, -12.0, -4.0)
+        elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
+        text_width = max(1.0, fm.horizontalAdvance(elided))
         text_left = rect.x() + (rect.width() - text_width) / 2.0
-        text_height = fm.height()
-        text_top = rect.y() + (rect.height() - text_height) / 2.0
-        baseline_y = text_top + fm.ascent()
+        baseline_y = rect.y() + (rect.height() - fm.height()) / 2.0 + fm.ascent()
         center_y = rect.center().y()
 
-        # 随时间轻微呼吸的波峰与羽化宽度（暂停时优雅定格）
-        breath = 0.5 + 0.5 * math.sin(self._breath_phase) if self._is_playing else 0.35
-        avg_char_w = max(10.0, text_width / max(1, len(elided)))
-        sigma_px = max(18.0, avg_char_w * WAVE_SIGMA_CHARS)
-        feather = min(text_width * 0.28, max(22.0, font.pointSizeF() * (1.45 + 0.55 * breath)))
+        self._elided = elided
+        self._text_left = text_left
+        self._text_width = text_width
+        self._center_y = center_y
 
-        # 进度头：0% 在最左（全灰），100% 离开最右（全亮白）
-        sweep_x = text_left + (text_width + feather) * self._progress
-        wave_center_x = text_left + text_width * self._progress
-        # 首尾柔和淡出波峰振幅，切句时自然浮起、收尾平稳回落
-        edge_fade = math.sin(math.pi * max(0.0, min(1.0, self._progress)))
-        amp = (WAVE_SCALE_AMP + 0.02 * (breath - 0.5)) * (0.45 + 0.55 * edge_fade)
-        float_px = WAVE_FLOAT_PX * (0.35 + 0.65 * edge_fade)
+        # 一次性构建整行与逐字矢量路径（彻底避免每帧 DirectWrite 布局与像素抖动）
+        self._full_path.addText(QPointF(text_left, baseline_y), font, elided)
 
-        # 用前缀宽度精确算出每个字符的固定槽位，保留英文 kerning 且整行不抖动
         prefix_w = 0.0
         for idx, ch in enumerate(elided):
-            next_w = float(fm.horizontalAdvance(elided[: idx + 1]))
+            next_w = fm.horizontalAdvance(elided[: idx + 1])
             char_w = max(0.0, next_w - prefix_w)
             char_left = text_left + prefix_w
             char_cx = char_left + char_w * 0.5
@@ -237,16 +292,76 @@ class OutlinedLabel(QLabel):
 
             if ch == " ":
                 continue
+            glyph_path = QPainterPath()
+            glyph_path.addText(QPointF(char_left, baseline_y), font, ch)
+            self._glyph_items.append((char_cx, glyph_path))
 
-            # 高斯钟形曲线计算当前字的缩放与上浮
+        # 预生成柔和扩散阴影（零硬黑边）
+        self._shadow_img = _make_soft_shadow_image(
+            w,
+            h,
+            self._full_path,
+            opacity=0.58 if self._enable_sweep else 0.50,
+            blur_scale=3,
+        )
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        text = self.text()
+        if not text:
+            return
+        self._ensure_cache()
+        if not self._elided:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if self._fade_alpha < 0.999:
+            painter.setOpacity(self._fade_alpha)
+
+        # 1) 柔和扩散投影（类似 Apple Music / LyricGlow 的通透浮动感）
+        if self._shadow_img is not None:
+            painter.drawImage(QPointF(0.0, 2.5), self._shadow_img)
+
+        # 2) 普通纯色模式（副行中文翻译 / 等待提示 / 占位符提示）
+        if not (self._enable_sweep and 0.0 <= self._progress <= 1.0):
+            painter.fillPath(self._full_path, self._text_color)
+            painter.end()
+            return
+
+        # 3) 亚像素光波起伏 + 羽化渐变填充 + 柔和呼吸微光
+        text_left = self._text_left
+        text_width = self._text_width
+        center_y = self._center_y
+        font = self.font()
+
+        breath = 0.5 + 0.5 * math.sin(self._breath_phase) if self._is_playing else 0.35
+        avg_char_w = max(10.0, text_width / max(1, len(self._elided)))
+        sigma_px = max(20.0, avg_char_w * WAVE_SIGMA_CHARS)
+        feather = min(text_width * 0.30, max(24.0, font.pointSizeF() * (1.5 + 0.5 * breath)))
+
+        sweep_x = text_left + (text_width + feather) * self._progress
+        wave_center_x = text_left + text_width * self._progress
+        edge_fade = math.sin(math.pi * max(0.0, min(1.0, self._progress)))
+        amp = (WAVE_SCALE_AMP + 0.02 * (breath - 0.5)) * (0.45 + 0.55 * edge_fade)
+        float_px = WAVE_FLOAT_PX * (0.35 + 0.65 * edge_fade)
+
+        inv_2sigma2 = 1.0 / (2.0 * sigma_px * sigma_px)
+        inv_feather = 1.0 / max(1.0, feather)
+        is_mid_playing = self._is_playing and 0.01 < self._progress < 0.99
+        glow_base = 30.0 + 36.0 * breath
+
+        for char_cx, glyph_path in self._glyph_items:
             dist = char_cx - wave_center_x
-            wave = math.exp(-(dist * dist) / (2.0 * sigma_px * sigma_px))
+            wave = math.exp(-(dist * dist) * inv_2sigma2)
             scale = 1.0 + amp * wave
             lift = -float_px * wave
 
-            # 计算当前字相对于光线前沿的亮白填充比例（0=全灰白，1=全亮白）
-            t_fill = max(0.0, min(1.0, (sweep_x - char_cx) / max(1.0, feather)))
-            # 平滑 smoothstep 曲线让明暗过渡更柔和
+            t_fill = (sweep_x - char_cx) * inv_feather
+            if t_fill < 0.0:
+                t_fill = 0.0
+            elif t_fill > 1.0:
+                t_fill = 1.0
             t_fill = t_fill * t_fill * (3.0 - 2.0 * t_fill)
 
             painter.save()
@@ -254,26 +369,15 @@ class OutlinedLabel(QLabel):
             painter.scale(scale, scale)
             painter.translate(-char_cx, -center_y)
 
-            draw_x = char_left
-            # 底层阴影 + 4 方向描边随字同步缩放
-            painter.setPen(self._shadow_color)
-            painter.drawText(int(round(draw_x + 1)), int(round(baseline_y + 2)), ch)
+            # 极柔和前沿白光呼吸（用低透明半粗描边产生真实光晕，无硬黑边）
+            if is_mid_playing and wave > 0.22:
+                glow_pen = QPen(QColor(255, 255, 255, int(glow_base * wave)), 2.4)
+                glow_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.strokePath(glyph_path, glow_pen)
 
-            painter.setPen(QPen(self._outline_color, 1))
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                painter.drawText(int(round(draw_x + dx)), int(round(baseline_y + dy)), ch)
-
-            # 波峰处柔和呼吸微光（仅在播放中且接近光线中心时出现）
-            if self._is_playing and wave > 0.25 and 0.01 < self._progress < 0.99:
-                glow_alpha = int((34 + 38 * breath) * wave)
-                painter.setPen(QColor(255, 255, 255, glow_alpha))
-                painter.drawText(int(round(draw_x)), int(round(baseline_y - 1)), ch)
-                painter.drawText(int(round(draw_x)), int(round(baseline_y + 1)), ch)
-
-            # 混合未唱灰白 (alpha 118) 与已唱纯亮白 (alpha 255)
-            alpha = int(round(118 + (255 - 118) * t_fill))
-            painter.setPen(QColor(255, 255, 255, alpha))
-            painter.drawText(int(round(draw_x)), int(round(baseline_y)), ch)
+            # 灰白未唱 (alpha 118) -> 纯亮白已唱 (alpha 255)
+            alpha = int(118 + 137 * t_fill)
+            painter.fillPath(glyph_path, QColor(255, 255, 255, alpha))
 
             painter.restore()
 
@@ -316,7 +420,7 @@ class LyricsOverlay(QWidget):
         self._anim_start = time.monotonic()
         self._secondary_fade_start: float = 0.0
         self._breath_timer = QTimer(self)
-        self._breath_timer.setInterval(33)  # ~30 FPS 丝滑呼吸感
+        self._breath_timer.setInterval(16)  # ~60 FPS 丝滑光波起伏与呼吸
         self._breath_timer.timeout.connect(self._on_breath_tick)
         self._breath_timer.start()
 
