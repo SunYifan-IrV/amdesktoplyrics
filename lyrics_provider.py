@@ -175,6 +175,27 @@ def merge_translations(
     return lines
 
 
+def _has_title_match(cand_title: str, target_title: str) -> bool:
+    """判断候选歌曲名与目标歌曲名是否有基本相关性（避免完全无关的乱配）。"""
+    ct = clean_query_text(cand_title).strip().lower()
+    tt = clean_query_text(target_title).strip().lower()
+    if not ct or not tt:
+        return False
+    # 去掉常见标点与空格后比较
+    ct_norm = re.sub(r"[\s\-_—–.,!?！？，。:：'\"()\[\]（）【】]+", "", ct)
+    tt_norm = re.sub(r"[\s\-_—–.,!?！？，。:：'\"()\[\]（）【】]+", "", tt)
+    if not ct_norm or not tt_norm:
+        return False
+    if ct_norm == tt_norm:
+        return True
+    if ct_norm in tt_norm or tt_norm in ct_norm:
+        return True
+    return False
+
+
+_MIN_MATCH_SCORE = 45.0
+
+
 def _score_generic(
     cand_title: str,
     cand_artist: str,
@@ -183,6 +204,9 @@ def _score_generic(
     artist: str,
     duration: float,
 ) -> float:
+    if not _has_title_match(cand_title, title):
+        return -1e6
+
     score = 0.0
     ct = cand_title.strip().lower()
     ca = cand_artist.strip().lower()
@@ -588,7 +612,7 @@ class LyricsProvider:
                         if not (item.get("syncedLyrics") or item.get("plainLyrics")):
                             continue
                         score = _score_candidate(item, clean_title, clean_artist, duration)
-                        if score > best_score:
+                        if score >= _MIN_MATCH_SCORE and score > best_score:
                             best_score = score
                             best_item = item
                     if best_item is not None and best_item.get("syncedLyrics"):
@@ -663,7 +687,8 @@ class LyricsProvider:
                     score = _score_generic(
                         song_name, artist_name, dur_sec, clean_title, clean_artist, duration
                     )
-                    scored.append((score, int(song_id)))
+                    if score >= _MIN_MATCH_SCORE:
+                        scored.append((score, int(song_id)))
                 if scored:
                     break
             except Exception:
@@ -798,7 +823,8 @@ class LyricsProvider:
                             clean_artist,
                             duration,
                         )
-                        scored.append((score, mid))
+                        if score >= _MIN_MATCH_SCORE:
+                            scored.append((score, mid))
                     if scored:
                         break
 
