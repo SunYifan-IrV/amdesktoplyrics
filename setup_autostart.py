@@ -1,9 +1,15 @@
-"""一键安装 / 卸载开机静默自启（监听 Apple Music 自动启停歌词）。
+"""一键安装 / 卸载开机静默自启。
+
+默认模式（推荐）：开机静默常驻运行 main.py（通用支持桌面端 + 网页版，
+配合“无歌/暂停时自动隐藏”体验最佳，且有单实例锁绝不双开）。
+
+可选 --watch-app 模式：开机运行 watcher.py，仅随 AppleMusic.exe 自动启停。
 
 用法：
-  py -3.13 setup_autostart.py install    # 添加开机自启并立即后台启动守护
-  py -3.13 setup_autostart.py uninstall  # 移除开机自启
-  py -3.13 setup_autostart.py status     # 查看状态
+  py -3.13 setup_autostart.py install              # 通用常驻模式（推荐）
+  py -3.13 setup_autostart.py install --watch-app  # 仅跟随 AppleMusic.exe 启停
+  py -3.13 setup_autostart.py uninstall            # 移除开机自启
+  py -3.13 setup_autostart.py status               # 查看状态
 """
 
 from __future__ import annotations
@@ -35,25 +41,32 @@ def get_pythonw() -> Path:
     return pythonw if pythonw.exists() else exe
 
 
-def install() -> None:
+def install(watch_app: bool = False) -> None:
     STARTUP_DIR.mkdir(parents=True, exist_ok=True)
     pythonw = get_pythonw()
+    target_script = WATCHER_SCRIPT if watch_app else (PROJECT_DIR / "main.py")
     vbs_content = (
         'Set WshShell = CreateObject("WScript.Shell")\n'
         f'WshShell.CurrentDirectory = "{PROJECT_DIR}"\n'
-        f'WshShell.Run """{pythonw}"" ""{WATCHER_SCRIPT}""", 0, False\n'
+        f'WshShell.Run """{pythonw}"" ""{target_script}""", 0, False\n'
     )
     VBS_PATH.write_text(vbs_content, encoding="utf-8")
+    mode_desc = (
+        "仅跟随 AppleMusic.exe 自动启停"
+        if watch_app
+        else "通用常驻托盘模式（有歌自动浮现，无歌/暂停自动隐藏）"
+    )
     print(f"已安装开机自启：{VBS_PATH}")
+    print(f"当前模式：{mode_desc}")
 
-    # 立刻后台静默启动一次守护
+    # 立刻后台静默启动
     subprocess.Popen(
-        [str(pythonw), str(WATCHER_SCRIPT)],
+        [str(pythonw), str(target_script)],
         cwd=str(PROJECT_DIR),
         creationflags=0x08000000,
         close_fds=True,
     )
-    print("已在后台启动守护进程（无黑框）。以后打开/关闭 Apple Music 会自动启停桌面歌词。")
+    print("已在后台静默启动（无黑框，且内置单实例锁防止双开）。")
 
 
 def uninstall() -> None:
@@ -78,7 +91,7 @@ def main() -> None:
 
     cmd = sys.argv[1]
     if cmd == "install":
-        install()
+        install(watch_app="--watch-app" in sys.argv[2:])
     elif cmd == "uninstall":
         uninstall()
     else:

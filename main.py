@@ -10,11 +10,41 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import re
 import sys
 import threading
 import time
 from typing import Optional
+
+_MAIN_MUTEX_NAME = "Global\\AppleMusicDesktopLyricsMainMutex"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_main_mutex() -> Optional[int]:
+    """确保同一时间只有一个桌面歌词主进程运行，防止双开重叠。"""
+    if sys.platform != "win32":
+        return 1
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, _MAIN_MUTEX_NAME)
+        if not handle:
+            return None
+        if kernel32.GetLastError() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return int(handle)
+    except Exception:
+        return 1
+
+
+def _release_main_mutex(handle: Optional[int]) -> None:
+    if sys.platform != "win32" or not handle or handle == 1:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
@@ -376,6 +406,10 @@ def main() -> int:
     parser.add_argument("--no-netease", action="store_true", help="禁用网易云翻译补全")
     args = parser.parse_args()
 
+    mutex = _acquire_main_mutex()
+    if mutex is None:
+        return 0
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
@@ -408,7 +442,10 @@ def main() -> int:
 
     overlay.show()
     controller.start()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        _release_main_mutex(mutex)
 
 
 if __name__ == "__main__":
