@@ -218,11 +218,14 @@ def _score_generic(
     elif tt and (tt in ct or ct in tt):
         score += 25.0
 
-    if ca and ta:
+    if ca and ta and ta not in ("未知歌手", "unknown artist", "unknown"):
         if ca == ta:
             score += 40.0
         elif ta in ca or ca in ta:
             score += 20.0
+        else:
+            # 歌手完全不匹配时重扣分，防止不同歌手的同名歌（如另一首 Monsoon）误匹配
+            score -= 35.0
 
     if duration > 0 and cand_duration > 0:
         diff = abs(cand_duration - duration)
@@ -494,6 +497,16 @@ class LyricsProvider:
             if plain_fallback is None and doc.plain_lyrics:
                 plain_fallback = doc
 
+        # 3) 方案 C 自动兜底：当标题搜不到（如 YouTube Music 只上报英文副标题），
+        #    用 album + artist + duration 反查同专辑下时长最接近的曲目
+        if album and duration > 0 and self.enable_netease_translation:
+            album_doc = self._fetch_from_netease_by_album(
+                title, artist, album, duration
+            )
+            if album_doc is not None and album_doc.lines:
+                self.cache.save(album_doc)
+                return album_doc
+
         if plain_fallback is not None:
             self.cache.save(plain_fallback)
         return plain_fallback
@@ -746,6 +759,111 @@ class LyricsProvider:
         except Exception:
             return None
         return None
+
+    def _fetch_from_netease_by_album(
+        self,
+        title: str,
+        artist: str,
+        album: str,
+        duration: float,
+        max_dur_diff: float = 2.8,
+    ) -> Optional[LyricDocument]:
+        """用 album + artist + duration 在网易云专辑曲目中反查真实歌曲并拉取歌词。"""
+        clean_album = clean_query_text(album)
+        clean_artist = clean_query_text(artist)
+        if not clean_album or duration <= 0:
+            return None
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Referer": "https://music.163.com/",
+        }
+        try:
+            with httpx.Client(timeout=self.timeout, headers=headers) as client:
+                query = f"{clean_album} {clean_artist}".strip()
+                resp = client.get(
+                    "https://music.163.com/api/search/get",
+                    params={"s": query, "type": 10, "limit": 5, "offset": 0},
+                )
+                if resp.status_code != 200:
+                    return None
+                albums = resp.json().get("result", {}).get("albums", [])
+                if not albums:
+                    return None
+
+                target_artist = clean_artist.lower()
+                candidate_ids: list[int] = []
+                for alb in albums:
+                    alb_id = alb.get("id")
+                    alb_artist = str(alb.get("artist", {}).get("name") or "").lower()
+                    if not alb_id:
+                        continue
+                    # 只看同歌手专辑，避免翻唱/合集误匹配
+                    if (
+                        target_artist
+                        and target_artist not in ("未知歌手", "unknown artist", "unknown")
+                        and alb_artist
+                        and target_artist not in alb_artist
+                        and alb_artist not in target_artist
+                    ):
+                        continue
+                    candidate_ids.append(int(alb_id))
+
+                best_song_id: Optional[int] = None
+                best_diff = max_dur_diff + 1.0
+                for alb_id in candidate_ids[:3]:
+                    alb_resp = client.get(
+                        f"https://music.163.com/api/v1/album/{alb_id}"
+                    )
+                    if alb_resp.status_code != 200:
+                        continue
+                    songs = alb_resp.json().get("songs", [])
+                    for song in songs:
+                        song_id = song.get("id")
+                        dt_ms = song.get("dt") or song.get("duration") or 0
+                        if not song_id or not dt_ms:
+                            continue
+                        dur_sec = float(dt_ms) / 1000.0
+                        diff = abs(dur_sec - duration)
+                        if diff <= max_dur_diff and diff < best_diff:
+                            best_diff = diff
+                            best_song_id = int(song_id)
+
+                if best_song_id is None:
+                    return None
+
+                lyric_resp = client.get(
+                    "https://music.163.com/api/song/lyric",
+                    params={"id": best_song_id, "lv": 1, "tv": -1},
+                )
+                if lyric_resp.status_code != 200:
+                    return None
+                payload = lyric_resp.json()
+                lrc = str(payload.get("lrc", {}).get("lyric", "") or "")
+                tlyric = str(payload.get("tlyric", {}).get("lyric", "") or "")
+                lines = parse_lrc(lrc)
+                if not lines:
+                    return None
+                trans_source = ""
+                if tlyric:
+                    merge_translations(lines, parse_lrc(tlyric))
+                    if any(line.translation for line in lines):
+                        trans_source = "netease"
+                return LyricDocument(
+                    track_key=make_track_key(title, artist),
+                    title=title,
+                    artist=artist,
+                    album=album,
+                    duration=duration,
+                    source="netease:album",
+                    lines=lines,
+                    synced_lrc=lrc,
+                    translation_lrc=tlyric,
+                    translation_source=trans_source,
+                    from_cache=False,
+                )
+        except Exception:
+            return None
 
     def _fetch_netease_translation_only(
         self, title: str, artist: str, duration: float
