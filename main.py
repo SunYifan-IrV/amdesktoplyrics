@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import sys
 import threading
 from typing import Optional
@@ -21,6 +22,47 @@ from lyrics_provider import LyricDocument, LyricsProvider
 from media_listener import SMTCListener, TrackState, format_source_name
 from overlay_ui import LyricsOverlay
 from translator import BatchTranslator
+
+# 前奏 / 间奏倒计时参数
+INTRO_TITLE_HOLD_SEC = 3.5     # 从头播放时先展示歌名/歌手的时长
+INTRO_MIN_DURATION_SEC = 5.0   # 短于此前奏不出圆点，直接展示歌名
+INTERLUDE_MIN_GAP_SEC = 5.0    # 句间空白至少 5s 才考虑显示间奏圆点
+INTERLUDE_TAIL_HOLD_SEC = 1.2  # 上一句唱完后多留 1.2s 余韵
+COUNTDOWN_SEC = 3.0            # 最后 3 秒每秒熄灭 1 个点
+
+_CREDIT_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"作词|作詞|作曲|编曲|編曲|制作|製作|制作人|製作人|"
+    r"混音|母带|录音|錄音|监制|監製|统筹|統籌|企划|企劃|"
+    r"和声|和聲|吉他|贝斯|貝斯|鼓|键盘|鍵盤|弦乐|弦樂|配唱|"
+    r"lyricist|lyrics?\s*by|composer|composed\s*by|"
+    r"arranger|arranged\s*by|producer|produced\s*by|mixed\s*by|mastered\s*by"
+    r")\s*[:：∶]",
+    re.IGNORECASE,
+)
+
+
+def is_credit_line(text: str) -> bool:
+    """识别网易云等来源开头的 作词/作曲/编曲 元数据行。"""
+    return bool(_CREDIT_LINE_RE.match(text or ""))
+
+
+def find_first_vocal_index(lines: list) -> int:
+    """跳过开头的 作词/作曲/编曲 行，返回第一句真正歌词的索引。"""
+    limit = min(len(lines), 10)
+    for i in range(limit):
+        if not is_credit_line(lines[i].text):
+            return i
+    return 0
+
+
+def countdown_progress(remaining_sec: float, countdown_sec: float = COUNTDOWN_SEC) -> float:
+    """remaining > 3s 时返回 0.0（三点全亮呼吸）；最后 3s 内线性映射到 [0.0, 1.0]。"""
+    if remaining_sec >= countdown_sec:
+        return 0.0
+    if remaining_sec <= 0.0:
+        return 1.0
+    return (countdown_sec - remaining_sec) / countdown_sec
 
 
 class LyricsController(QObject):
@@ -231,17 +273,26 @@ class LyricsController(QObject):
                 self._start_fetch_thread(state, force_refresh=False)
             elif doc is not None and doc.lines:
                 idx = doc.get_line_index(state.position)
-                if idx < 0:
-                    first_ts = doc.lines[0].time_sec
-                    if first_ts >= 4.0:
-                        self._emit_lyrics("", state.artist)
-                        self.progress_updated.emit(-1.0, False)
-                        intro_prog = max(0.0, min(1.0, state.position / first_ts))
-                        self.interlude_updated.emit(intro_prog, state.is_playing)
-                    else:
+                first_vocal_idx = find_first_vocal_index(doc.lines)
+                first_vocal_ts = doc.lines[first_vocal_idx].time_sec
+
+                if idx < first_vocal_idx:
+                    remaining = first_vocal_ts - state.position
+                    # 前奏很短时不强行闪圆点，直接展示歌名/歌手
+                    if first_vocal_ts < INTRO_MIN_DURATION_SEC:
                         self._emit_lyrics(f"♪ {state.title}", state.artist)
                         self.interlude_updated.emit(-1.0, False)
                         self.progress_updated.emit(-1.0, False)
+                    # 从头播放前 3.5s 先稳稳展示歌名/歌手；若用户拖动跳过前奏开头则直接进圆点
+                    elif state.position < INTRO_TITLE_HOLD_SEC:
+                        self._emit_lyrics(f"♪ {state.title}", state.artist)
+                        self.interlude_updated.emit(-1.0, False)
+                        self.progress_updated.emit(-1.0, False)
+                    else:
+                        self._emit_lyrics("", state.artist)
+                        self.progress_updated.emit(-1.0, False)
+                        intro_prog = countdown_progress(remaining)
+                        self.interlude_updated.emit(intro_prog, state.is_playing)
                 else:
                     line = doc.lines[idx]
                     # 估算当前句的人声演唱时长（避免间奏/结尾拖太久）
@@ -257,23 +308,16 @@ class LyricsController(QObject):
 
                     est_dur = max(1.5, len(line.text.strip()) * 0.32)
                     effective_dur = min(gap, max(2.2, est_dur))
-                    interlude_start = line.time_sec + effective_dur + 0.6
+                    interlude_start = line.time_sec + effective_dur + INTERLUDE_TAIL_HOLD_SEC
 
-                    # 长间奏（句间空隙 >= 5s 且唱完后剩余时间 >= 2s）：显示三点呼吸倒计时
+                    # 长间奏：上一句多留 1.2s 余韵后显示三点，最后 3s 逐点熄灭
                     if (
                         idx + 1 < len(doc.lines)
-                        and gap >= 5.0
-                        and (next_ts - interlude_start) >= 2.0
+                        and gap >= INTERLUDE_MIN_GAP_SEC
+                        and (next_ts - interlude_start) >= COUNTDOWN_SEC
                         and state.position >= interlude_start
                     ):
-                        interlude_prog = max(
-                            0.0,
-                            min(
-                                1.0,
-                                (state.position - interlude_start)
-                                / (next_ts - interlude_start),
-                            ),
-                        )
+                        interlude_prog = countdown_progress(next_ts - state.position)
                         self._emit_lyrics("", "")
                         self.progress_updated.emit(-1.0, False)
                         self.interlude_updated.emit(interlude_prog, state.is_playing)
