@@ -415,6 +415,16 @@ class LyricsProvider:
         force_refresh: bool = False,
     ) -> Optional[LyricDocument]:
         """获取指定歌曲的歌词文档（优先本地 LRC，其次缓存，再在线多源回退）。"""
+        # 0) 拦截浏览器占位符标题（如 "Firefox 正在播放媒体"），避免乱搜乱缓存
+        lowered_title = (title or "").strip().lower()
+        if (
+            not lowered_title
+            or "正在播放媒体" in lowered_title
+            or "is playing media" in lowered_title
+            or lowered_title in ("未知曲目", "unknown", "unknown title")
+        ):
+            return None
+
         # 1) 最高优先级：本地 local_lyrics/ 目录下的 .lrc 文件
         local_doc = self._load_local_lrc(title, artist, album, duration)
         if local_doc is not None:

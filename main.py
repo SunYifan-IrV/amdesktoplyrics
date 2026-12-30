@@ -198,6 +198,17 @@ class LyricsController(QObject):
 
             self._emit_source(format_source_name(state.source_app))
 
+            if state.is_placeholder:
+                with self._lock:
+                    self._current_track_key = state.track_key
+                    self._current_doc = None
+                self._emit_lyrics(
+                    "当前浏览器未上报歌曲信息",
+                    "请检查网页版 Apple Music 或换用 Chrome / Edge / 桌面版",
+                )
+                await asyncio.sleep(0.5)
+                continue
+
             track_changed = False
             with self._lock:
                 self._current_state = state

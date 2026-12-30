@@ -48,6 +48,7 @@ BROWSER_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("edge", "Edge"),
     ("chrome", "Chrome"),
     ("firefox", "Firefox"),
+    ("308046b0af4a39cb", "Firefox"),  # Firefox x64 Windows AppUserModelId
     ("brave", "Brave"),
     ("opera", "Opera"),
     ("vivaldi", "Vivaldi"),
@@ -58,6 +59,27 @@ _WEB_SUFFIX_RE = re.compile(
     r"\s*(?:[-–—|·]\s*)?Apple\s+Music\s*$",
     re.IGNORECASE,
 )
+
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:"
+    r".*正在播放媒体|"
+    r".*is\s+playing\s+media|"
+    r"media\s+is\s+playing|"
+    r"未知曲目|"
+    r"unknown(?:\s+title)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_placeholder_metadata(title: str, artist: str = "") -> bool:
+    """判断 SMTC 上报的标题是否为浏览器/系统占位符（如 'Firefox 正在播放媒体'）。"""
+    t = (title or "").strip()
+    if not t:
+        return True
+    if _PLACEHOLDER_TITLE_RE.match(t):
+        return True
+    return False
 
 
 def _is_browser_app(app_id: str) -> bool:
@@ -115,6 +137,7 @@ class TrackState:
     raw_position: float  # SMTC 原始上报的 position（秒）
     is_apple_music: bool
     timestamp: float  # time.monotonic()
+    is_placeholder: bool = False
 
     @property
     def track_key(self) -> tuple[str, str, str]:
@@ -363,6 +386,7 @@ class SMTCListener:
             title, artist, album = clean_media_metadata(
                 raw_title, raw_artist, raw_album
             )
+            placeholder = is_placeholder_metadata(title, artist)
 
             playback_info = session.get_playback_info()
             status_str = (
@@ -403,6 +427,7 @@ class SMTCListener:
                 raw_position=raw_pos,
                 is_apple_music=is_am,
                 timestamp=time.monotonic(),
+                is_placeholder=placeholder,
             )
             self._last_state = state
             return state
