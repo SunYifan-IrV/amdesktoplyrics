@@ -111,6 +111,8 @@ def load_ui_config() -> dict:
         "y": None,
         "font_size": 24,
         "show_translation": True,
+        "enable_sweep": True,
+        "enable_wave_scale": True,
         "locked": False,
     }
     if not CONFIG_PATH.exists():
@@ -199,6 +201,8 @@ class OutlinedLabel(QLabel):
         super().__init__(text, parent)
         self._text_color = QColor(color)
         self._enable_sweep = enable_sweep
+        self._sweep_enabled: bool = True
+        self._wave_scale_enabled: bool = True
         self._progress: float = -1.0  # < 0 表示关闭扫光，直接纯色绘制
         self._interlude_progress: float = -1.0  # >= 0 表示前奏/间奏三点呼吸倒计时
         self._is_playing: bool = False
@@ -250,10 +254,23 @@ class OutlinedLabel(QLabel):
             self._is_playing = is_playing
             self.update()
 
+    def set_sweep_enabled(self, enabled: bool) -> None:
+        self._sweep_enabled = bool(enabled)
+        self.update()
+
+    def set_wave_scale_enabled(self, enabled: bool) -> None:
+        self._wave_scale_enabled = bool(enabled)
+        self.update()
+
     def set_breath_phase(self, phase: float) -> None:
         self._breath_phase = phase
-        if self._enable_sweep and self._is_playing and (
-            0.0 <= self._progress <= 1.0 or 0.0 <= self._interlude_progress <= 1.0
+        if (
+            self._enable_sweep
+            and self._is_playing
+            and (
+                (self._sweep_enabled and 0.0 <= self._progress <= 1.0)
+                or 0.0 <= self._interlude_progress <= 1.0
+            )
         ):
             self.update()
 
@@ -409,8 +426,8 @@ class OutlinedLabel(QLabel):
         if self._shadow_img is not None:
             painter.drawImage(QPointF(0.0, 2.5), self._shadow_img)
 
-        # 2) 普通纯色模式（副行中文翻译 / 等待提示 / 占位符提示）
-        if not (self._enable_sweep and 0.0 <= self._progress <= 1.0):
+        # 2) 普通纯色模式（副行中文翻译 / 等待提示 / 占位符提示 / 用户关闭扫光）
+        if not (self._enable_sweep and self._sweep_enabled and 0.0 <= self._progress <= 1.0):
             painter.fillPath(self._full_path, self._text_color)
             painter.end()
             return
@@ -440,8 +457,6 @@ class OutlinedLabel(QLabel):
         for char_cx, glyph_path in self._glyph_items:
             dist = char_cx - wave_center_x
             wave = math.exp(-(dist * dist) * inv_2sigma2)
-            scale = 1.0 + amp * wave
-            lift = -float_px * wave
 
             t_fill = (sweep_x - char_cx) * inv_feather
             if t_fill < 0.0:
@@ -451,9 +466,12 @@ class OutlinedLabel(QLabel):
             t_fill = t_fill * t_fill * (3.0 - 2.0 * t_fill)
 
             painter.save()
-            painter.translate(char_cx, center_y + lift)
-            painter.scale(scale, scale)
-            painter.translate(-char_cx, -center_y)
+            if self._wave_scale_enabled:
+                scale = 1.0 + amp * wave
+                lift = -float_px * wave
+                painter.translate(char_cx, center_y + lift)
+                painter.scale(scale, scale)
+                painter.translate(-char_cx, -center_y)
 
             # 极柔和前沿白光呼吸（用低透明半粗描边产生真实光晕，无硬黑边）
             if is_mid_playing and wave > 0.22:
@@ -488,6 +506,8 @@ class LyricsOverlay(QWidget):
         self._config = load_ui_config()
         self._locked: bool = bool(self._config.get("locked", False))
         self._show_translation: bool = bool(self._config.get("show_translation", True))
+        self._enable_sweep: bool = bool(self._config.get("enable_sweep", True))
+        self._enable_wave_scale: bool = bool(self._config.get("enable_wave_scale", True))
         self._apple_music_only: bool = bool(apple_music_only)
         self._font_size: int = max(14, min(48, int(self._config.get("font_size", 24))))
         self._llm_available = llm_available
@@ -606,6 +626,8 @@ class LyricsOverlay(QWidget):
         self.primary_label = OutlinedLabel(
             "♪ 等待 Apple Music 播放...", "#FFFFFF", self, enable_sweep=True
         )
+        self.primary_label.set_sweep_enabled(self._enable_sweep)
+        self.primary_label.set_wave_scale_enabled(self._enable_wave_scale)
         self.primary_label.setMinimumHeight(42)
         root.addWidget(self.primary_label)
 
@@ -643,6 +665,19 @@ class LyricsOverlay(QWidget):
         self.action_trans.setChecked(self._show_translation)
         self.action_trans.triggered.connect(self._set_show_translation)
         menu.addAction(self.action_trans)
+
+        self.action_sweep = QAction("逐字扫光高亮", self)
+        self.action_sweep.setCheckable(True)
+        self.action_sweep.setChecked(self._enable_sweep)
+        self.action_sweep.triggered.connect(self._set_sweep_enabled)
+        menu.addAction(self.action_sweep)
+
+        self.action_wave = QAction("光波大小变化", self)
+        self.action_wave.setCheckable(True)
+        self.action_wave.setChecked(self._enable_wave_scale)
+        self.action_wave.setEnabled(self._enable_sweep)
+        self.action_wave.triggered.connect(self._set_wave_scale_enabled)
+        menu.addAction(self.action_wave)
 
         menu.addSeparator()
 
@@ -736,6 +771,21 @@ class LyricsOverlay(QWidget):
         self._config["show_translation"] = self._show_translation
         save_ui_config(self._config)
         self.translation_toggled.emit(self._show_translation)
+
+    def _set_sweep_enabled(self, enabled: bool) -> None:
+        self._enable_sweep = bool(enabled)
+        self.primary_label.set_sweep_enabled(self._enable_sweep)
+        self.action_sweep.setChecked(self._enable_sweep)
+        self.action_wave.setEnabled(self._enable_sweep)
+        self._config["enable_sweep"] = self._enable_sweep
+        save_ui_config(self._config)
+
+    def _set_wave_scale_enabled(self, enabled: bool) -> None:
+        self._enable_wave_scale = bool(enabled)
+        self.primary_label.set_wave_scale_enabled(self._enable_wave_scale)
+        self.action_wave.setChecked(self._enable_wave_scale)
+        self._config["enable_wave_scale"] = self._enable_wave_scale
+        save_ui_config(self._config)
 
     def set_locked(self, locked: bool, save: bool = True) -> None:
         self._locked = bool(locked)
