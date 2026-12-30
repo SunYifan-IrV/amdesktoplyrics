@@ -24,6 +24,16 @@
 
 ---
 
+## 网页版 Apple Music 使用指南
+
+- **直接双击 `start.bat`** 即可使用网页版（支持 Chrome / Edge / Firefox / Brave / Opera / Vivaldi 等现代浏览器）。
+- 在 Edge / Chrome 中将 `https://music.apple.com` 安装为独立应用（PWA）也完全支持。
+- 右键点击系统托盘图标，顶部会显示当前来源（例如 `来源：Edge (网页)` 或 `来源：Apple Music`），方便确认是否已连接到正确标签页。
+- 如需避免其他浏览器音频标签页干扰，可暂时关闭其他有声网页，或在托盘菜单勾选 **「仅监听 Apple Music 桌面端」** 切回桌面端独占模式。
+- > 注意：`enable_autostart.bat` 仅监控桌面客户端 `AppleMusic.exe`（不会监控浏览器进程，以免平时上网误弹歌词窗）。网页版用户请直接使用 `start.bat`。
+
+---
+
 ## 核心功能
 
 - **Windows SMTC 精准监听**：直接读取 Apple Music 的歌名、歌手、专辑、播放状态与进度，并使用 `time.monotonic()` 线性插值 + 状态变化校准，解决官方客户端进度不实时推送的问题。

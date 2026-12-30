@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import re
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -40,6 +41,64 @@ except ImportError:
 
 # Apple Music 在 Windows 上的常见 AppUserModelId 关键字
 APPLE_MUSIC_KEYWORDS = ("applemusic", "appleinc.applemusic", "itunes")
+
+# 支持网页版 Apple Music 的常见浏览器 AppUserModelId 关键字
+BROWSER_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("msedge", "Edge"),
+    ("edge", "Edge"),
+    ("chrome", "Chrome"),
+    ("firefox", "Firefox"),
+    ("brave", "Brave"),
+    ("opera", "Opera"),
+    ("vivaldi", "Vivaldi"),
+    ("arc", "Arc"),
+)
+
+_WEB_SUFFIX_RE = re.compile(
+    r"\s*(?:[-–—|·]\s*)?Apple\s+Music\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_browser_app(app_id: str) -> bool:
+    normalized = app_id.lower()
+    return any(keyword in normalized for keyword, _ in BROWSER_KEYWORDS)
+
+
+def format_source_name(app_id: str) -> str:
+    """将 Windows AppUserModelId 转为友好的显示名称。"""
+    if not app_id:
+        return "未知来源"
+    if _is_apple_music_app(app_id):
+        return "Apple Music"
+    normalized = app_id.lower()
+    for keyword, label in BROWSER_KEYWORDS:
+        if keyword in normalized:
+            return f"{label} (网页)"
+    return app_id.split("!")[0].split("_")[0]
+
+
+def clean_media_metadata(
+    title: str, artist: str, album: str
+) -> tuple[str, str, str]:
+    """清洗 Apple Music 桌面端与网页端常见的标题/歌手/专辑格式问题。"""
+    clean_title = (title or "").strip()
+    clean_artist = (artist or "").strip()
+    clean_album = (album or "").strip()
+
+    # 去除浏览器网页版标题末尾可能附带的 " - Apple Music" / " | Apple Music"
+    clean_title = _WEB_SUFFIX_RE.sub("", clean_title).strip() or clean_title
+
+    # Apple Music Windows / 网页版常把 "歌手 — 专辑" 合并在 artist 字段中
+    if not clean_album and clean_artist:
+        for sep in (" — ", " – "):
+            if sep in clean_artist:
+                parts = clean_artist.split(sep, 1)
+                clean_artist = parts[0].strip()
+                clean_album = parts[1].strip()
+                break
+
+    return clean_title, clean_artist, clean_album
 
 
 @dataclass(frozen=True)
@@ -221,8 +280,14 @@ class SMTCListener:
         return self._manager
 
     def _pick_session(self, manager: SessionManager):
-        """优先选择 Apple Music 会话；若未找到且不限制，则回退到当前会话。"""
+        """选择最佳媒体会话：
+        1. Apple Music 桌面客户端（正在播放优先）
+        2. 若不限制仅桌面端：正在播放的浏览器会话（适配网页版 Apple Music）
+        3. 兜底：系统当前焦点会话
+        """
         apple_sessions = []
+        browser_playing = []
+        browser_other = []
         try:
             sessions = manager.get_sessions()
         except Exception:
@@ -235,9 +300,21 @@ class SMTCListener:
                 app_id = ""
             if _is_apple_music_app(app_id):
                 apple_sessions.append(session)
+            elif not self.apple_music_only and _is_browser_app(app_id):
+                is_playing = False
+                try:
+                    info = session.get_playback_info()
+                    is_playing = bool(
+                        info and info.playback_status == PlaybackStatus.PLAYING
+                    )
+                except Exception:
+                    pass
+                if is_playing:
+                    browser_playing.append(session)
+                else:
+                    browser_other.append(session)
 
         if apple_sessions:
-            # 若存在多个 Apple Music 会话，优先正在播放的
             for session in apple_sessions:
                 try:
                     info = session.get_playback_info()
@@ -250,11 +327,21 @@ class SMTCListener:
         if self.apple_music_only:
             return None
 
+        # 网页版优先：正在播放的浏览器会话
+        if browser_playing:
+            return browser_playing[0]
+
         # 回退到系统当前焦点会话
         try:
-            return manager.get_current_session()
+            current = manager.get_current_session()
+            if current is not None:
+                return current
         except Exception:
-            return None
+            pass
+
+        if browser_other:
+            return browser_other[0]
+        return None
 
     async def get_state(self) -> Optional[TrackState]:
         """读取一次当前媒体状态并返回插值后的 TrackState。"""
@@ -270,18 +357,12 @@ class SMTCListener:
             is_am = _is_apple_music_app(app_id)
 
             media_props = await session.try_get_media_properties_async()
-            title = (media_props.title or "").strip() if media_props else ""
-            artist = (media_props.artist or "").strip() if media_props else ""
-            album = (media_props.album_title or "").strip() if media_props else ""
-
-            # Apple Music Windows 客户端常把 "歌手 — 专辑" 合并在 artist 字段中
-            if not album and artist:
-                for sep in (" — ", " – "):
-                    if sep in artist:
-                        parts = artist.split(sep, 1)
-                        artist = parts[0].strip()
-                        album = parts[1].strip()
-                        break
+            raw_title = (media_props.title or "").strip() if media_props else ""
+            raw_artist = (media_props.artist or "").strip() if media_props else ""
+            raw_album = (media_props.album_title or "").strip() if media_props else ""
+            title, artist, album = clean_media_metadata(
+                raw_title, raw_artist, raw_album
+            )
 
             playback_info = session.get_playback_info()
             status_str = (

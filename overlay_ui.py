@@ -173,13 +173,19 @@ class LyricsOverlay(QWidget):
     rematch_requested = Signal()
     llm_translate_requested = Signal()
     translation_toggled = Signal(bool)
+    apple_only_toggled = Signal(bool)
     quit_requested = Signal()
 
-    def __init__(self, llm_available: bool = False) -> None:
+    def __init__(
+        self,
+        llm_available: bool = False,
+        apple_music_only: bool = False,
+    ) -> None:
         super().__init__()
         self._config = load_ui_config()
         self._locked: bool = bool(self._config.get("locked", False))
         self._show_translation: bool = bool(self._config.get("show_translation", True))
+        self._apple_music_only: bool = bool(apple_music_only)
         self._font_size: int = max(14, min(48, int(self._config.get("font_size", 24))))
         self._llm_available = llm_available
         self._drag_offset: Optional[QPoint] = None
@@ -286,6 +292,18 @@ class LyricsOverlay(QWidget):
         self.tray.setToolTip("Apple Music 桌面歌词")
 
         menu = QMenu()
+        self.action_source = QAction("来源：等待播放...", self)
+        self.action_source.setEnabled(False)
+        menu.addAction(self.action_source)
+
+        self.action_apple_only = QAction("仅监听 Apple Music 桌面端", self)
+        self.action_apple_only.setCheckable(True)
+        self.action_apple_only.setChecked(self._apple_music_only)
+        self.action_apple_only.triggered.connect(self._on_apple_only_toggled)
+        menu.addAction(self.action_apple_only)
+
+        menu.addSeparator()
+
         self.action_lock = QAction("锁定 / 鼠标穿透", self)
         self.action_lock.setCheckable(True)
         self.action_lock.setChecked(self._locked)
@@ -334,6 +352,15 @@ class LyricsOverlay(QWidget):
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self.set_locked(not self._locked)
+
+    def _on_apple_only_toggled(self, checked: bool) -> None:
+        self._apple_music_only = bool(checked)
+        self.apple_only_toggled.emit(self._apple_music_only)
+
+    def set_source_label(self, label: str) -> None:
+        text = f"来源：{label}" if label else "来源：等待播放..."
+        self.action_source.setText(text)
+        self.tray.setToolTip(f"Apple Music 桌面歌词（{text}）")
 
     def _apply_font_size(self) -> None:
         primary_font = QFont("Microsoft YaHei UI", self._font_size, QFont.Weight.Bold)

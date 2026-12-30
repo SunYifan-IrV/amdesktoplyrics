@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from lyrics_provider import LyricDocument, LyricsProvider
-from media_listener import SMTCListener, TrackState
+from media_listener import SMTCListener, TrackState, format_source_name
 from overlay_ui import LyricsOverlay
 from translator import BatchTranslator
 
@@ -27,6 +27,7 @@ class LyricsController(QObject):
     """在后台线程运行 SMTC 监听与歌词拉取，通过 Qt Signal 安全更新 UI。"""
 
     lyrics_updated = Signal(str, str)
+    source_updated = Signal(str)
     status_notified = Signal(str, str)
 
     def __init__(
@@ -50,6 +51,7 @@ class LyricsController(QObject):
         self._current_state: Optional[TrackState] = None
         self._current_doc: Optional[LyricDocument] = None
         self._last_displayed: tuple[str, str] = ("", "")
+        self._last_source_label: str = ""
         self._lock = threading.Lock()
         self._fetching_key: Optional[tuple[str, str, str]] = None
         self._translating_key: Optional[str] = None
@@ -72,6 +74,16 @@ class LyricsController(QObject):
         if pair != self._last_displayed:
             self._last_displayed = pair
             self.lyrics_updated.emit(primary, secondary)
+
+    def _emit_source(self, label: str) -> None:
+        if label != self._last_source_label:
+            self._last_source_label = label
+            self.source_updated.emit(label)
+
+    def set_apple_music_only(self, enabled: bool) -> None:
+        self.listener.apple_music_only = bool(enabled)
+        mode = "仅桌面客户端" if enabled else "桌面端 + 网页版通用"
+        self.status_notified.emit("监听模式已切换", f"当前模式：{mode}")
 
     def request_rematch(self) -> None:
         with self._lock:
@@ -179,9 +191,12 @@ class LyricsController(QObject):
                     self._current_state = None
                     self._current_track_key = None
                     self._current_doc = None
+                self._emit_source("")
                 self._emit_lyrics("♪ 等待 Apple Music 播放...", "")
                 await asyncio.sleep(0.5)
                 continue
+
+            self._emit_source(format_source_name(state.source_app))
 
             track_changed = False
             with self._lock:
@@ -220,12 +235,17 @@ def main() -> int:
         apple_music_only=args.apple_only,
         enable_netease=not args.no_netease,
     )
-    overlay = LyricsOverlay(llm_available=controller.translator.is_available)
+    overlay = LyricsOverlay(
+        llm_available=controller.translator.is_available,
+        apple_music_only=args.apple_only,
+    )
 
     controller.lyrics_updated.connect(overlay.set_lyrics)
+    controller.source_updated.connect(overlay.set_source_label)
     controller.status_notified.connect(overlay.show_tray_message)
     overlay.rematch_requested.connect(controller.request_rematch)
     overlay.llm_translate_requested.connect(controller.request_llm_translate)
+    overlay.apple_only_toggled.connect(controller.set_apple_music_only)
     overlay.quit_requested.connect(app.quit)
 
     app.aboutToQuit.connect(controller.stop)
