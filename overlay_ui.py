@@ -318,51 +318,66 @@ class OutlinedLabel(QLabel):
         )
 
     def _paint_interlude_dots(self, painter: QPainter) -> None:
-        """绘制 Apple Music 风格前奏/间奏三点呼吸倒计时（从左到右逐个平滑淡出）。"""
+        """绘制稳重的前奏/间奏三点倒计时：慢呼吸、无晃动、最后 3 秒从右往左顿挫消失。"""
         rect = QRectF(self.contentsRect())
         cx = rect.center().x()
         cy = rect.center().y()
-        base_r = max(4.2, min(11.0, self.font().pointSizeF() * 0.24))
+        base_r = max(4.4, min(11.0, self.font().pointSizeF() * 0.24))
         spacing = base_r * 3.9
         progress = max(0.0, min(1.0, self._interlude_progress))
 
+        # 稳重的整体慢呼吸（约 5.3s 一周期，不上下晃动）
+        if self._is_playing:
+            breath = 0.5 + 0.5 * math.sin(self._breath_phase * 0.42)
+        else:
+            breath = 0.5
+
         for i in range(3):
-            seg_start = i / 3.0
-            seg_end = (i + 1) / 3.0
-            # 该圆点的消失进度：0 = 完全显示，1 = 完全消失
+            # 从右往左依次消失：i=2 (最右) 先消失，i=0 (最左) 最后消失
+            order = 2 - i
+            seg_start = order / 3.0
+            seg_end = (order + 1) / 3.0
+
             if progress <= seg_start:
                 fade_out = 0.0
             elif progress >= seg_end:
                 fade_out = 1.0
             else:
-                t = (progress - seg_start) / (seg_end - seg_start)
-                fade_out = t * t * (3.0 - 2.0 * t)  # smoothstep
+                # 在每秒前 22% 内干脆收束消失，后 78% 稳稳停顿，形成明确的 3-2-1 节拍顿挫感
+                local_t = (progress - seg_start) / (seg_end - seg_start)
+                if local_t >= 0.22:
+                    fade_out = 1.0
+                else:
+                    t = local_t / 0.22
+                    # ease-in cubic：起势干脆，收尾利落
+                    fade_out = t * t * t
 
             remain = 1.0 - fade_out
             if remain <= 0.01:
                 continue
 
-            # 柔和波浪呼吸（暂停时稳定保持）
-            if self._is_playing:
-                breath = 0.5 + 0.5 * math.sin(self._breath_phase * 1.15 - i * 0.85)
+            # 最后 3 秒进入倒计时节奏后，其余留下的点稳住亮度不再继续呼吸干扰
+            if progress > 0.0:
+                dot_scale = 0.45 + 0.55 * remain
+                alpha = int(round(242 * remain))
+                glow_factor = 0.14 * remain
             else:
-                breath = 0.5
+                dot_scale = 0.97 + 0.06 * breath
+                alpha = int(round(202 + 46 * breath))
+                glow_factor = 0.10 + 0.10 * breath
 
-            scale = (0.35 + 0.65 * remain) * (0.90 + 0.16 * breath)
-            r = base_r * scale
-            alpha = int(round((155 + 95 * breath) * remain))
+            r = base_r * dot_scale
             dx = (i - 1) * spacing
-            lift = -1.5 * breath * remain if self._is_playing else 0.0
-            dot_center = QPointF(cx + dx, cy + lift)
+            dot_center = QPointF(cx + dx, cy)
 
             # 柔和扩散阴影（零硬黑边）
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, int(round(alpha * 0.24))))
+            painter.setBrush(QColor(0, 0, 0, int(round(alpha * 0.26))))
             painter.drawEllipse(dot_center + QPointF(0.0, 2.2), r * 1.35, r * 1.35)
 
-            # 轻微外柔光
-            painter.setBrush(QColor(255, 255, 255, int(round(alpha * 0.18 * breath))))
-            painter.drawEllipse(dot_center, r * 1.45, r * 1.45)
+            # 克制的柔光
+            painter.setBrush(QColor(255, 255, 255, int(round(alpha * glow_factor))))
+            painter.drawEllipse(dot_center, r * 1.42, r * 1.42)
 
             # 主圆点
             painter.setBrush(QColor(255, 255, 255, alpha))
