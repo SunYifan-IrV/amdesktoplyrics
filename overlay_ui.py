@@ -26,7 +26,6 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QIcon,
-    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -44,6 +43,11 @@ from PySide6.QtWidgets import (
 )
 
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+
+# 光波起伏动画参数（可按喜好直接微调）
+WAVE_SCALE_AMP = 0.12     # 光线中心最大放大比例（0.12 = 112%）
+WAVE_SIGMA_CHARS = 2.2    # 波浪影响半径（单位：约多少个字宽）
+WAVE_FLOAT_PX = 2.0       # 光线中心轻微上浮像素
 
 # Windows API 常量（用于可靠的鼠标穿透）
 _GWL_EXSTYLE = -20
@@ -200,67 +204,79 @@ class OutlinedLabel(QLabel):
             painter.end()
             return
 
-        # 3) 逐字羽化渐变扫光 + 呼吸光晕
+        # 3) 光波起伏：逐字亚像素缩放 + 轻微上浮 + 羽化渐变填充 + 呼吸光晕
         text_width = max(1, fm.horizontalAdvance(elided))
         text_left = rect.x() + (rect.width() - text_width) / 2.0
-        text_right = text_left + text_width
+        text_height = fm.height()
+        text_top = rect.y() + (rect.height() - text_height) / 2.0
+        baseline_y = text_top + fm.ascent()
+        center_y = rect.center().y()
 
-        # 未唱底色（半透明灰白）
-        painter.setPen(self._unplayed_color)
-        painter.drawText(rect, flags, elided)
-
-        # 随时间轻微呼吸的羽化宽度和光晕强度（暂停时稳定保持在当前位置）
+        # 随时间轻微呼吸的波峰与羽化宽度（暂停时优雅定格）
         breath = 0.5 + 0.5 * math.sin(self._breath_phase) if self._is_playing else 0.35
+        avg_char_w = max(10.0, text_width / max(1, len(elided)))
+        sigma_px = max(18.0, avg_char_w * WAVE_SIGMA_CHARS)
         feather = min(text_width * 0.28, max(22.0, font.pointSizeF() * (1.45 + 0.55 * breath)))
 
-        # 进度头从左边缘平滑扫到右边缘（把羽化带考虑进去，0% 全灰、100% 全亮白）
+        # 进度头：0% 在最左（全灰），100% 离开最右（全亮白）
         sweep_x = text_left + (text_width + feather) * self._progress
+        wave_center_x = text_left + text_width * self._progress
+        # 首尾柔和淡出波峰振幅，切句时自然浮起、收尾平稳回落
+        edge_fade = math.sin(math.pi * max(0.0, min(1.0, self._progress)))
+        amp = (WAVE_SCALE_AMP + 0.02 * (breath - 0.5)) * (0.45 + 0.55 * edge_fade)
+        float_px = WAVE_FLOAT_PX * (0.35 + 0.65 * edge_fade)
 
-        # 极轻柔的前沿光晕（用裁剪矩形内叠加一层淡白发光，不越界）
-        if self._is_playing and 0.02 < self._progress < 0.99:
-            glow_alpha = int(38 + 42 * breath)
-            glow_grad = QLinearGradient(text_left, 0, text_right, 0)
-            stop_center = max(0.0, min(1.0, (sweep_x - feather * 0.45 - text_left) / text_width))
-            stop_span = max(0.02, min(0.22, (feather * 1.15) / text_width))
-            glow_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-            if stop_center - stop_span > 0.0:
-                glow_grad.setColorAt(stop_center - stop_span, QColor(255, 255, 255, 0))
-            glow_grad.setColorAt(stop_center, QColor(255, 255, 255, glow_alpha))
-            if stop_center + stop_span < 1.0:
-                glow_grad.setColorAt(stop_center + stop_span, QColor(255, 255, 255, 0))
-            glow_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.setPen(QPen(glow_grad, 0))
-            painter.drawText(rect.translated(0, -1), flags, elided)
-            painter.drawText(rect.translated(0, 1), flags, elided)
+        # 用前缀宽度精确算出每个字符的固定槽位，保留英文 kerning 且整行不抖动
+        prefix_w = 0.0
+        for idx, ch in enumerate(elided):
+            next_w = float(fm.horizontalAdvance(elided[: idx + 1]))
+            char_w = max(0.0, next_w - prefix_w)
+            char_left = text_left + prefix_w
+            char_cx = char_left + char_w * 0.5
+            prefix_w = next_w
 
-        # 主扫光填充（已唱亮白 -> 羽化渐变 -> 未唱透明）
-        fill_grad = QLinearGradient(text_left, 0, text_right, 0)
-        solid_end = (sweep_x - feather - text_left) / text_width
-        fade_end = (sweep_x - text_left) / text_width
+            if ch == " ":
+                continue
 
-        if fade_end <= 0.0:
-            painter.end()
-            return
+            # 高斯钟形曲线计算当前字的缩放与上浮
+            dist = char_cx - wave_center_x
+            wave = math.exp(-(dist * dist) / (2.0 * sigma_px * sigma_px))
+            scale = 1.0 + amp * wave
+            lift = -float_px * wave
 
-        if solid_end >= 1.0:
-            painter.setPen(self._text_color)
-            painter.drawText(rect, flags, elided)
-            painter.end()
-            return
+            # 计算当前字相对于光线前沿的亮白填充比例（0=全灰白，1=全亮白）
+            t_fill = max(0.0, min(1.0, (sweep_x - char_cx) / max(1.0, feather)))
+            # 平滑 smoothstep 曲线让明暗过渡更柔和
+            t_fill = t_fill * t_fill * (3.0 - 2.0 * t_fill)
 
-        solid_clamped = max(0.0, min(1.0, solid_end))
-        fade_clamped = max(solid_clamped, min(1.0, fade_end))
+            painter.save()
+            painter.translate(char_cx, center_y + lift)
+            painter.scale(scale, scale)
+            painter.translate(-char_cx, -center_y)
 
-        fill_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
-        if solid_clamped > 0.0:
-            fill_grad.setColorAt(solid_clamped, QColor(255, 255, 255, 255))
-        if fade_clamped > solid_clamped:
-            fill_grad.setColorAt(fade_clamped, QColor(255, 255, 255, 0))
-        if fade_clamped < 1.0:
-            fill_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+            draw_x = char_left
+            # 底层阴影 + 4 方向描边随字同步缩放
+            painter.setPen(self._shadow_color)
+            painter.drawText(int(round(draw_x + 1)), int(round(baseline_y + 2)), ch)
 
-        painter.setPen(QPen(fill_grad, 0))
-        painter.drawText(rect, flags, elided)
+            painter.setPen(QPen(self._outline_color, 1))
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                painter.drawText(int(round(draw_x + dx)), int(round(baseline_y + dy)), ch)
+
+            # 波峰处柔和呼吸微光（仅在播放中且接近光线中心时出现）
+            if self._is_playing and wave > 0.25 and 0.01 < self._progress < 0.99:
+                glow_alpha = int((34 + 38 * breath) * wave)
+                painter.setPen(QColor(255, 255, 255, glow_alpha))
+                painter.drawText(int(round(draw_x)), int(round(baseline_y - 1)), ch)
+                painter.drawText(int(round(draw_x)), int(round(baseline_y + 1)), ch)
+
+            # 混合未唱灰白 (alpha 118) 与已唱纯亮白 (alpha 255)
+            alpha = int(round(118 + (255 - 118) * t_fill))
+            painter.setPen(QColor(255, 255, 255, alpha))
+            painter.drawText(int(round(draw_x)), int(round(baseline_y)), ch)
+
+            painter.restore()
+
         painter.end()
 
 
@@ -493,7 +509,8 @@ class LyricsOverlay(QWidget):
         )
         self.primary_label.setFont(primary_font)
         self.secondary_label.setFont(secondary_font)
-        self.primary_label.setMinimumHeight(self._font_size + 18)
+        # 多预留一点上下缓冲，避免光线波峰放大 12% + 上浮 2px 时裁切或越界
+        self.primary_label.setMinimumHeight(self._font_size + 28)
         self.secondary_label.setMinimumHeight(max(24, int(self._font_size * 0.72) + 14))
         self.primary_label.update()
         self.secondary_label.update()
