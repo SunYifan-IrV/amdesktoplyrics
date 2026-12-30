@@ -243,6 +243,31 @@ class OutlinedLabel(QLabel):
         super().resizeEvent(event)
         self._invalidate_cache()
 
+    def get_text_hit_rect(self) -> QRectF:
+        """返回紧贴歌词文字（或三点倒计时）的命中矩形（局部坐标），空内容返回空矩形。"""
+        if self._enable_sweep and 0.0 <= self._interlude_progress <= 1.0:
+            rect = QRectF(self.contentsRect())
+            base_r = max(4.4, min(11.0, self.font().pointSizeF() * 0.24))
+            spacing = base_r * 3.9
+            half_w = spacing + base_r + 14.0
+            half_h = base_r + 12.0
+            cx, cy = rect.center().x(), rect.center().y()
+            return QRectF(cx - half_w, cy - half_h, half_w * 2.0, half_h * 2.0)
+
+        if not self.text():
+            return QRectF()
+        self._ensure_cache()
+        if not self._elided:
+            return QRectF()
+        fm = QFontMetricsF(self.font())
+        half_h = fm.height() * 0.5 + 6.0
+        return QRectF(
+            self._text_left - 10.0,
+            self._center_y - half_h,
+            self._text_width + 20.0,
+            half_h * 2.0,
+        )
+
     def set_progress(self, progress: float, is_playing: bool) -> None:
         if abs(progress - self._progress) > 0.0005 or is_playing != self._is_playing:
             self._progress = progress
@@ -529,6 +554,10 @@ class LyricsOverlay(QWidget):
         self._llm_available = llm_available
         self._drag_offset: Optional[QPoint] = None
         self._hovered: bool = False
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(150)  # 150ms 防鼠标快速划过误触
+        self._hover_timer.timeout.connect(self._activate_hover)
 
         self._setup_window()
         self._setup_ui()
@@ -992,29 +1021,52 @@ class LyricsOverlay(QWidget):
     def show_tray_message(self, title: str, message: str) -> None:
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 2500)
 
+    def _activate_hover(self) -> None:
+        if not self._locked and self.underMouse():
+            self._hovered = True
+            self.toolbar.setVisible(True)
+            self.update()
+
+    def _compute_tight_hit_rect(self) -> QRectF:
+        """合并主/副歌词的真实文字命中矩形（窗口坐标）。"""
+        hit = QRectF()
+        for label in (self.primary_label, self.secondary_label):
+            if not label.isVisible():
+                continue
+            r = label.get_text_hit_rect()
+            if r.isEmpty():
+                continue
+            top_left = QPointF(label.mapTo(self, r.topLeft().toPoint()))
+            mapped = QRectF(top_left, r.size())
+            hit = mapped if hit.isEmpty() else hit.united(mapped)
+        return hit
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
-        # 未锁定时始终画一层极淡透明背景 (alpha=14)，确保 Windows 不会把鼠标点击穿透到底层桌面
-        # 悬停时加深并显示边框，方便拖动定位
+        # 未锁定时：
+        # - 已激活悬停：画整个控制框，方便鼠标上移点 A- / A+ / 锁定穿透
+        # - 未激活悬停：只在真实歌词文字紧贴的小矩形画 alpha=2 命中层，周围空白完全穿透零误触
         if not self._locked:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if self._hovered:
                 painter.setBrush(QColor(18, 18, 22, 125))
                 painter.setPen(QPen(QColor(255, 255, 255, 70), 1))
+                painter.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 12, 12)
             else:
-                painter.setBrush(QColor(0, 0, 0, 14))
-                painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 12, 12)
+                tight = self._compute_tight_hit_rect()
+                if not tight.isEmpty():
+                    painter.setBrush(QColor(0, 0, 0, 2))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(tight.intersected(QRectF(self.rect())), 10, 10)
             painter.end()
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         if not self._locked:
-            self._hovered = True
-            self.toolbar.setVisible(True)
-            self.update()
+            self._hover_timer.start()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._hover_timer.stop()
         if not self._locked:
             self._hovered = False
             self.toolbar.setVisible(False)
@@ -1023,7 +1075,11 @@ class LyricsOverlay(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if not self._locked and event.button() == Qt.MouseButton.LeftButton:
+            self._hover_timer.stop()
+            self._hovered = True
+            self.toolbar.setVisible(True)
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.update()
             event.accept()
             return
         super().mousePressEvent(event)
