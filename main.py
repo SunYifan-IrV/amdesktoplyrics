@@ -440,7 +440,11 @@ def main() -> int:
 
     app.aboutToQuit.connect(controller.stop)
 
-    overlay.show()
+    # 开启自动隐藏时启动直接静默待命在托盘，等真正播歌且匹配到歌词再自动浮现
+    if not overlay._auto_hide:
+        overlay.show()
+    else:
+        overlay.hide()
     controller.start()
     try:
         return app.exec()

@@ -63,14 +63,14 @@ def _set_windows_click_through(hwnd: int, enable: bool) -> None:
         return
     try:
         user32 = ctypes.windll.user32
-        get_style = user32.GetWindowLongW
-        set_style = user32.SetWindowLongW
-        ex_style = get_style(hwnd, _GWL_EXSTYLE)
+        ex_style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
         if enable:
             ex_style |= _WS_EX_LAYERED | _WS_EX_TRANSPARENT
         else:
             ex_style &= ~_WS_EX_TRANSPARENT
-        set_style(hwnd, _GWL_EXSTYLE, ex_style)
+        user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex_style)
+        # 刷新非客户区/扩展样式，确保 Windows 立即生效（SWP_NOMOVE|NOSIZE|NOZORDER|FRAMECHANGED）
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)
     except Exception:
         pass
 
@@ -536,7 +536,7 @@ class LyricsOverlay(QWidget):
         self._setup_breath_timer()
         self._apply_font_size()
         self._apply_position()
-        self.set_locked(self._locked, save=False)
+        self.set_locked(self._locked, save=False, reveal_if_unlocked=False)
 
     def _setup_breath_timer(self) -> None:
         self._anim_start = time.monotonic()
@@ -571,6 +571,8 @@ class LyricsOverlay(QWidget):
                 self._fade_active = False
                 if self._fade_target <= 0.001:
                     self.hide()
+                else:
+                    self.setWindowOpacity(1.0)
 
     def _setup_window(self) -> None:
         self.setWindowTitle("Apple Music 桌面歌词")
@@ -916,7 +918,7 @@ class LyricsOverlay(QWidget):
                 QTimer.singleShot(
                     30, lambda: _set_windows_click_through(int(self.winId()), self._locked)
                 )
-            if self._fade_target < 0.999 or not self.isVisible():
+            if self._fade_target < 0.999 or self.windowOpacity() < 0.99:
                 self._fade_from = self.windowOpacity()
                 self._fade_target = 1.0
                 self._fade_duration = 0.20
@@ -925,6 +927,8 @@ class LyricsOverlay(QWidget):
         else:
             if not self.isVisible():
                 return
+            self._hovered = False
+            self.toolbar.setVisible(False)
             if self._fade_target > 0.001 or not self._fade_active:
                 self._fade_from = self.windowOpacity()
                 self._fade_target = 0.0
@@ -932,24 +936,35 @@ class LyricsOverlay(QWidget):
                 self._fade_anim_start = now
                 self._fade_active = True
 
-    def set_locked(self, locked: bool, save: bool = True) -> None:
+    def set_locked(
+        self,
+        locked: bool,
+        save: bool = True,
+        reveal_if_unlocked: bool = True,
+    ) -> None:
         self._locked = bool(locked)
         self.action_lock.setChecked(self._locked)
         if self._locked:
             self.toolbar.setVisible(False)
             self._hovered = False
 
-        # Qt 属性 + Win32 原生样式双重保证鼠标穿透生效
+        # 只使用 Win32 WS_EX_TRANSPARENT 切换鼠标穿透，避免 setWindowFlag 重建 HWND 导致丢位置/样式卡死
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._locked)
-        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, self._locked)
-        self.show()
-        QTimer.singleShot(
-            30, lambda: _set_windows_click_through(int(self.winId()), self._locked)
-        )
+        if self.isVisible():
+            _set_windows_click_through(int(self.winId()), self._locked)
+            QTimer.singleShot(
+                30, lambda: _set_windows_click_through(int(self.winId()), self._locked)
+            )
 
         if save:
             self._config["locked"] = self._locked
             save_ui_config(self._config)
+
+        # 如果之前因自动隐藏而隐藏了，用户手动解锁时立即浮现方便拖动定位
+        if reveal_if_unlocked and not self._locked and not self.isVisible():
+            self.setWindowOpacity(1.0)
+            self.show()
+            _set_windows_click_through(int(self.winId()), False)
 
         self.update()
 
@@ -978,12 +993,17 @@ class LyricsOverlay(QWidget):
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 2500)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
-        # 仅在未锁定且悬停时绘制极淡的背景框，方便拖动定位
-        if self._hovered and not self._locked:
+        # 未锁定时始终画一层极淡透明背景 (alpha=14)，确保 Windows 不会把鼠标点击穿透到底层桌面
+        # 悬停时加深并显示边框，方便拖动定位
+        if not self._locked:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setBrush(QColor(18, 18, 22, 110))
-            painter.setPen(QPen(QColor(255, 255, 255, 60), 1))
+            if self._hovered:
+                painter.setBrush(QColor(18, 18, 22, 125))
+                painter.setPen(QPen(QColor(255, 255, 255, 70), 1))
+            else:
+                painter.setBrush(QColor(0, 0, 0, 14))
+                painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 12, 12)
             painter.end()
 
