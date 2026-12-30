@@ -308,7 +308,8 @@ class SMTCListener:
         2. 若不限制仅桌面端：正在播放的浏览器会话（适配网页版 Apple Music）
         3. 兜底：系统当前焦点会话
         """
-        apple_sessions = []
+        apple_playing = []
+        apple_other = []
         browser_playing = []
         browser_other = []
         try:
@@ -321,40 +322,42 @@ class SMTCListener:
                 app_id = session.source_app_user_model_id or ""
             except Exception:
                 app_id = ""
+            is_playing = False
+            try:
+                info = session.get_playback_info()
+                is_playing = bool(
+                    info and info.playback_status == PlaybackStatus.PLAYING
+                )
+            except Exception:
+                pass
+
             if _is_apple_music_app(app_id):
-                apple_sessions.append(session)
+                if is_playing:
+                    apple_playing.append(session)
+                else:
+                    apple_other.append(session)
             elif not self.apple_music_only and _is_browser_app(app_id):
-                is_playing = False
-                try:
-                    info = session.get_playback_info()
-                    is_playing = bool(
-                        info and info.playback_status == PlaybackStatus.PLAYING
-                    )
-                except Exception:
-                    pass
                 if is_playing:
                     browser_playing.append(session)
                 else:
                     browser_other.append(session)
 
-        if apple_sessions:
-            for session in apple_sessions:
-                try:
-                    info = session.get_playback_info()
-                    if info and info.playback_status == PlaybackStatus.PLAYING:
-                        return session
-                except Exception:
-                    continue
-            return apple_sessions[0]
+        # 1) 正在播放的 Apple Music 桌面端最优先
+        if apple_playing:
+            return apple_playing[0]
 
         if self.apple_music_only:
-            return None
+            return apple_other[0] if apple_other else None
 
-        # 网页版优先：正在播放的浏览器会话
+        # 2) Apple Music 未在播放时，优先正在播放的浏览器会话（网页端恢复播放立即接管）
         if browser_playing:
             return browser_playing[0]
 
-        # 回退到系统当前焦点会话
+        # 3) 均未播放时，优先返回 Apple Music 桌面端（保留当前曲目状态/暂停倒计时）
+        if apple_other:
+            return apple_other[0]
+
+        # 4) 回退到系统当前焦点会话
         try:
             current = manager.get_current_session()
             if current is not None:
