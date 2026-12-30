@@ -13,6 +13,7 @@ import asyncio
 import re
 import sys
 import threading
+import time
 from typing import Optional
 
 from PySide6.QtCore import QObject, Signal
@@ -71,6 +72,7 @@ class LyricsController(QObject):
     lyrics_updated = Signal(str, str)
     progress_updated = Signal(float, bool)
     interlude_updated = Signal(float, bool)
+    visibility_suggested = Signal(bool)
     source_updated = Signal(str)
     status_notified = Signal(str, str)
 
@@ -78,6 +80,7 @@ class LyricsController(QObject):
         self,
         apple_music_only: bool = False,
         enable_netease: bool = True,
+        auto_hide_delay: float = 5.0,
     ) -> None:
         super().__init__()
         self.listener = SMTCListener(
@@ -96,6 +99,9 @@ class LyricsController(QObject):
         self._current_doc: Optional[LyricDocument] = None
         self._last_displayed: tuple[str, str] = ("", "")
         self._last_source_label: str = ""
+        self._auto_hide_delay: float = max(0.0, float(auto_hide_delay))
+        self._inactive_since: Optional[float] = None
+        self._last_visibility: Optional[bool] = None
         self._lock = threading.Lock()
         self._fetching_key: Optional[tuple[str, str, str]] = None
         self._translating_key: Optional[str] = None
@@ -128,6 +134,23 @@ class LyricsController(QObject):
         self.listener.apple_music_only = bool(enabled)
         mode = "仅桌面客户端" if enabled else "桌面端 + 网页版通用"
         self.status_notified.emit("监听模式已切换", f"当前模式：{mode}")
+
+    def set_auto_hide_delay(self, seconds: float) -> None:
+        self._auto_hide_delay = max(0.0, float(seconds))
+
+    def _update_visibility(self, is_active: bool) -> None:
+        now = time.monotonic()
+        if is_active:
+            self._inactive_since = None
+            target = True
+        else:
+            if self._inactive_since is None:
+                self._inactive_since = now
+            target = (now - self._inactive_since) < self._auto_hide_delay
+
+        if target != self._last_visibility:
+            self._last_visibility = target
+            self.visibility_suggested.emit(target)
 
     def request_rematch(self) -> None:
         with self._lock:
@@ -239,6 +262,7 @@ class LyricsController(QObject):
                 self._emit_lyrics("♪ 等待 Apple Music 播放...", "")
                 self.interlude_updated.emit(-1.0, False)
                 self.progress_updated.emit(-1.0, False)
+                self._update_visibility(False)
                 await asyncio.sleep(0.5)
                 continue
 
@@ -254,6 +278,7 @@ class LyricsController(QObject):
                 )
                 self.interlude_updated.emit(-1.0, False)
                 self.progress_updated.emit(-1.0, False)
+                self._update_visibility(False)
                 await asyncio.sleep(0.5)
                 continue
 
@@ -265,6 +290,14 @@ class LyricsController(QObject):
                     self._current_doc = None
                     track_changed = True
                 doc = self._current_doc
+
+            is_active_music = bool(
+                state.is_playing
+                and not state.is_placeholder
+                and doc is not None
+                and bool(doc.lines)
+            )
+            self._update_visibility(is_active_music)
 
             if track_changed:
                 self._emit_lyrics(f"♪ {state.title}", state.artist)
@@ -346,23 +379,29 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
+    overlay = LyricsOverlay(
+        llm_available=False,
+        apple_music_only=args.apple_only,
+    )
     controller = LyricsController(
         apple_music_only=args.apple_only,
         enable_netease=not args.no_netease,
+        auto_hide_delay=overlay.auto_hide_delay,
     )
-    overlay = LyricsOverlay(
-        llm_available=controller.translator.is_available,
-        apple_music_only=args.apple_only,
-    )
+    overlay.action_llm.setEnabled(controller.translator.is_available)
+    if controller.translator.is_available:
+        overlay.action_llm.setText("用 LLM 批量翻译当前歌曲")
 
     controller.lyrics_updated.connect(overlay.set_lyrics)
     controller.progress_updated.connect(overlay.set_lyric_progress)
     controller.interlude_updated.connect(overlay.set_interlude_progress)
+    controller.visibility_suggested.connect(overlay.set_media_visible)
     controller.source_updated.connect(overlay.set_source_label)
     controller.status_notified.connect(overlay.show_tray_message)
     overlay.rematch_requested.connect(controller.request_rematch)
     overlay.llm_translate_requested.connect(controller.request_llm_translate)
     overlay.apple_only_toggled.connect(controller.set_apple_music_only)
+    overlay.auto_hide_delay_changed.connect(controller.set_auto_hide_delay)
     overlay.quit_requested.connect(app.quit)
 
     app.aboutToQuit.connect(controller.stop)

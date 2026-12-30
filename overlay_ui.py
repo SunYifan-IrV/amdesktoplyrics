@@ -22,6 +22,7 @@ from typing import Optional
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QColor,
     QFont,
     QFontMetricsF,
@@ -35,6 +36,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QPushButton,
@@ -113,6 +115,8 @@ def load_ui_config() -> dict:
         "show_translation": True,
         "enable_sweep": True,
         "enable_wave_scale": True,
+        "auto_hide": True,
+        "auto_hide_delay": 5.0,
         "locked": False,
     }
     if not CONFIG_PATH.exists():
@@ -495,6 +499,7 @@ class LyricsOverlay(QWidget):
     llm_translate_requested = Signal()
     translation_toggled = Signal(bool)
     apple_only_toggled = Signal(bool)
+    auto_hide_delay_changed = Signal(float)
     quit_requested = Signal()
 
     def __init__(
@@ -508,6 +513,17 @@ class LyricsOverlay(QWidget):
         self._show_translation: bool = bool(self._config.get("show_translation", True))
         self._enable_sweep: bool = bool(self._config.get("enable_sweep", True))
         self._enable_wave_scale: bool = bool(self._config.get("enable_wave_scale", True))
+        self._auto_hide: bool = bool(self._config.get("auto_hide", True))
+        try:
+            self._auto_hide_delay: float = max(0.0, float(self._config.get("auto_hide_delay", 5.0)))
+        except (TypeError, ValueError):
+            self._auto_hide_delay = 5.0
+        self._media_should_show: bool = True
+        self._fade_target: float = 1.0
+        self._fade_anim_start: float = 0.0
+        self._fade_from: float = 1.0
+        self._fade_duration: float = 0.22
+        self._fade_active: bool = False
         self._apple_music_only: bool = bool(apple_music_only)
         self._font_size: int = max(14, min(48, int(self._config.get("font_size", 24))))
         self._llm_available = llm_available
@@ -543,6 +559,18 @@ class LyricsOverlay(QWidget):
                 self.secondary_label.set_fade_alpha(1.0)
             else:
                 self.secondary_label.set_fade_alpha(0.35 + 0.65 * (elapsed / 0.16))
+
+        # 悬浮窗自动显隐淡入/淡出
+        if self._fade_active:
+            t = min(1.0, (now - self._fade_anim_start) / max(0.05, self._fade_duration))
+            # smoothstep
+            t = t * t * (3.0 - 2.0 * t)
+            opacity = self._fade_from + (self._fade_target - self._fade_from) * t
+            self.setWindowOpacity(opacity)
+            if t >= 1.0:
+                self._fade_active = False
+                if self._fade_target <= 0.001:
+                    self.hide()
 
     def _setup_window(self) -> None:
         self.setWindowTitle("Apple Music 桌面歌词")
@@ -681,6 +709,41 @@ class LyricsOverlay(QWidget):
 
         menu.addSeparator()
 
+        self.action_auto_hide = QAction("无歌/暂停时自动隐藏", self)
+        self.action_auto_hide.setCheckable(True)
+        self.action_auto_hide.setChecked(self._auto_hide)
+        self.action_auto_hide.triggered.connect(self._set_auto_hide)
+        menu.addAction(self.action_auto_hide)
+
+        self.delay_menu = QMenu("自动隐藏延迟", menu)
+        self._delay_group = QActionGroup(self)
+        self._delay_group.setExclusive(True)
+        self._delay_actions: dict[float, QAction] = {}
+        for sec, label in (
+            (0.0, "立即 (0 秒)"),
+            (3.0, "3 秒"),
+            (5.0, "5 秒"),
+            (10.0, "10 秒"),
+            (30.0, "30 秒"),
+        ):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(abs(self._auto_hide_delay - sec) < 0.01)
+            act.triggered.connect(lambda _c=False, s=sec: self._set_auto_hide_delay(s))
+            self._delay_group.addAction(act)
+            self.delay_menu.addAction(act)
+            self._delay_actions[sec] = act
+
+        self.delay_menu.addSeparator()
+        self.action_custom_delay = QAction("自定义...", self)
+        self.action_custom_delay.triggered.connect(self._prompt_custom_delay)
+        self.delay_menu.addAction(self.action_custom_delay)
+        self.delay_menu.setEnabled(self._auto_hide)
+        self._update_delay_menu_label()
+        menu.addMenu(self.delay_menu)
+
+        menu.addSeparator()
+
         action_font_up = QAction("字体增大 (+2)", self)
         action_font_up.triggered.connect(lambda: self.adjust_font_size(2))
         menu.addAction(action_font_up)
@@ -786,6 +849,88 @@ class LyricsOverlay(QWidget):
         self.action_wave.setChecked(self._enable_wave_scale)
         self._config["enable_wave_scale"] = self._enable_wave_scale
         save_ui_config(self._config)
+
+    @property
+    def auto_hide_delay(self) -> float:
+        return self._auto_hide_delay
+
+    def _update_delay_menu_label(self) -> None:
+        val = self._auto_hide_delay
+        num_str = f"{int(val)}" if abs(val - round(val)) < 0.01 else f"{val:.1f}"
+        self.delay_menu.setTitle(f"自动隐藏延迟（{num_str} 秒）")
+
+    def _set_auto_hide(self, enabled: bool) -> None:
+        self._auto_hide = bool(enabled)
+        self.action_auto_hide.setChecked(self._auto_hide)
+        self.delay_menu.setEnabled(self._auto_hide)
+        self._config["auto_hide"] = self._auto_hide
+        save_ui_config(self._config)
+        self.set_media_visible(self._media_should_show)
+
+    def _set_auto_hide_delay(self, seconds: float) -> None:
+        self._auto_hide_delay = max(0.0, float(seconds))
+        self._config["auto_hide_delay"] = self._auto_hide_delay
+        save_ui_config(self._config)
+        matched = False
+        for sec, act in self._delay_actions.items():
+            is_match = abs(self._auto_hide_delay - sec) < 0.01
+            act.setChecked(is_match)
+            if is_match:
+                matched = True
+        self.action_custom_delay.setText(
+            "自定义..."
+            if matched
+            else f"自定义...（当前 {self._auto_hide_delay:g} 秒）"
+        )
+        self._update_delay_menu_label()
+        self.auto_hide_delay_changed.emit(self._auto_hide_delay)
+
+    def _prompt_custom_delay(self) -> None:
+        val, ok = QInputDialog.getDouble(
+            None,
+            "自动隐藏延迟",
+            "暂停或无歌后等待多少秒隐藏歌词窗：",
+            value=self._auto_hide_delay,
+            minValue=0.0,
+            maxValue=300.0,
+            decimals=1,
+        )
+        if ok:
+            self._set_auto_hide_delay(val)
+
+    def set_media_visible(self, visible: bool) -> None:
+        self._media_should_show = bool(visible)
+        should_show = True
+        if self._auto_hide:
+            # 未锁定且鼠标正在悬停拖动/操作时，暂时保持可见
+            if self._hovered and not self._locked:
+                should_show = True
+            else:
+                should_show = self._media_should_show
+
+        now = time.monotonic()
+        if should_show:
+            if not self.isVisible():
+                self.setWindowOpacity(0.0)
+                self.show()
+                QTimer.singleShot(
+                    30, lambda: _set_windows_click_through(int(self.winId()), self._locked)
+                )
+            if self._fade_target < 0.999 or not self.isVisible():
+                self._fade_from = self.windowOpacity()
+                self._fade_target = 1.0
+                self._fade_duration = 0.20
+                self._fade_anim_start = now
+                self._fade_active = True
+        else:
+            if not self.isVisible():
+                return
+            if self._fade_target > 0.001 or not self._fade_active:
+                self._fade_from = self.windowOpacity()
+                self._fade_target = 0.0
+                self._fade_duration = 0.28
+                self._fade_anim_start = now
+                self._fade_active = True
 
     def set_locked(self, locked: bool, save: bool = True) -> None:
         self._locked = bool(locked)
