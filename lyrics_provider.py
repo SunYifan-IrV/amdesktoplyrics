@@ -682,8 +682,9 @@ class LyricsProvider:
             queries.append(clean_title)
 
         scored: list[tuple[float, int]] = []
+        alias_candidates: list[tuple[float, int]] = []  # 跨语种译名高置信度候选 (dur_diff, id)
         seen_ids: set[int] = set()
-        for q in queries:
+        for q_idx, q in enumerate(queries):
             try:
                 resp = client.get(
                     "https://music.163.com/api/search/get",
@@ -692,7 +693,7 @@ class LyricsProvider:
                 if resp.status_code != 200:
                     continue
                 songs = resp.json().get("result", {}).get("songs", [])
-                for song in songs:
+                for rank, song in enumerate(songs):
                     song_id = song.get("id")
                     if not song_id or song_id in seen_ids:
                         continue
@@ -706,13 +707,31 @@ class LyricsProvider:
                     )
                     if score >= _MIN_MATCH_SCORE:
                         scored.append((score, int(song_id)))
+                    # 若用完整 "歌名+歌手" 搜索时网易云已通过别名把正确歌曲排在前 2 名，
+                    # 且时长误差 <= 1.5s（如 Too Smart / Cheer Chen -> 太聪明 / 陈绮贞 0.2s），高置信度放行
+                    elif (
+                        q_idx == 0
+                        and clean_artist
+                        and clean_artist.lower() not in ("未知歌手", "unknown artist", "unknown")
+                        and rank < 2
+                        and duration > 0
+                        and dur_sec > 0
+                    ):
+                        dur_diff = abs(dur_sec - duration)
+                        if dur_diff <= 1.5:
+                            alias_candidates.append((dur_diff, int(song_id)))
                 if scored:
                     break
             except Exception:
                 continue
 
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [song_id for _, song_id in scored[:3]]
+        if scored:
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return [song_id for _, song_id in scored[:3]]
+        if alias_candidates:
+            alias_candidates.sort(key=lambda pair: pair[0])
+            return [song_id for _, song_id in alias_candidates[:2]]
+        return []
 
     def _fetch_from_netease(
         self,
