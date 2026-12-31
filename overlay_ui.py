@@ -117,6 +117,7 @@ def load_ui_config() -> dict:
         "enable_wave_scale": True,
         "auto_hide": True,
         "auto_hide_delay": 5.0,
+        "lyric_offset": 0.0,
         "locked": False,
     }
     if not CONFIG_PATH.exists():
@@ -525,6 +526,7 @@ class LyricsOverlay(QWidget):
     translation_toggled = Signal(bool)
     apple_only_toggled = Signal(bool)
     auto_hide_delay_changed = Signal(float)
+    lyric_offset_changed = Signal(float)
     quit_requested = Signal()
 
     def __init__(
@@ -543,6 +545,10 @@ class LyricsOverlay(QWidget):
             self._auto_hide_delay: float = max(0.0, float(self._config.get("auto_hide_delay", 5.0)))
         except (TypeError, ValueError):
             self._auto_hide_delay = 5.0
+        try:
+            self._lyric_offset: float = float(self._config.get("lyric_offset", 0.0))
+        except (TypeError, ValueError):
+            self._lyric_offset = 0.0
         self._media_should_show: bool = True
         self._fade_target: float = 1.0
         self._fade_anim_start: float = 0.0
@@ -783,6 +789,23 @@ class LyricsOverlay(QWidget):
         action_font_down.triggered.connect(lambda: self.adjust_font_size(-2))
         menu.addAction(action_font_down)
 
+        self.offset_menu = QMenu("歌词时间微调", menu)
+        for delta, label in (
+            (1.0, "提前 1.0 秒"),
+            (0.5, "提前 0.5 秒"),
+            (-0.5, "延后 0.5 秒"),
+            (-1.0, "延后 1.0 秒"),
+        ):
+            act = QAction(label, self)
+            act.triggered.connect(lambda _c=False, d=delta: self._adjust_lyric_offset(d))
+            self.offset_menu.addAction(act)
+        self.offset_menu.addSeparator()
+        act_reset_offset = QAction("重置 (0.0 秒)", self)
+        act_reset_offset.triggered.connect(lambda: self._set_lyric_offset(0.0))
+        self.offset_menu.addAction(act_reset_offset)
+        self._update_offset_menu_label()
+        menu.addMenu(self.offset_menu)
+
         menu.addSeparator()
 
         action_rematch = QAction("重新匹配歌词", self)
@@ -884,6 +907,30 @@ class LyricsOverlay(QWidget):
     @property
     def auto_hide_delay(self) -> float:
         return self._auto_hide_delay
+
+    @property
+    def lyric_offset(self) -> float:
+        return self._lyric_offset
+
+    def _update_offset_menu_label(self) -> None:
+        val = self._lyric_offset
+        if abs(val) < 0.01:
+            desc = "0.0s"
+        elif val > 0:
+            desc = f"提前 {val:.1f}s"
+        else:
+            desc = f"延后 {-val:.1f}s"
+        self.offset_menu.setTitle(f"歌词时间微调（{desc}）")
+
+    def _adjust_lyric_offset(self, delta: float) -> None:
+        self._set_lyric_offset(round(self._lyric_offset + delta, 1))
+
+    def _set_lyric_offset(self, value: float) -> None:
+        self._lyric_offset = max(-10.0, min(10.0, float(value)))
+        self._config["lyric_offset"] = self._lyric_offset
+        save_ui_config(self._config)
+        self._update_offset_menu_label()
+        self.lyric_offset_changed.emit(self._lyric_offset)
 
     def _update_delay_menu_label(self) -> None:
         val = self._auto_hide_delay

@@ -111,6 +111,7 @@ class LyricsController(QObject):
         apple_music_only: bool = False,
         enable_netease: bool = True,
         auto_hide_delay: float = 5.0,
+        lyric_offset: float = 0.0,
     ) -> None:
         super().__init__()
         self.listener = SMTCListener(
@@ -130,6 +131,7 @@ class LyricsController(QObject):
         self._last_displayed: tuple[str, str] = ("", "")
         self._last_source_label: str = ""
         self._auto_hide_delay: float = max(0.0, float(auto_hide_delay))
+        self._lyric_offset: float = max(-10.0, min(10.0, float(lyric_offset)))
         self._inactive_since: Optional[float] = None
         self._last_visibility: Optional[bool] = None
         self._lock = threading.Lock()
@@ -167,6 +169,9 @@ class LyricsController(QObject):
 
     def set_auto_hide_delay(self, seconds: float) -> None:
         self._auto_hide_delay = max(0.0, float(seconds))
+
+    def set_lyric_offset(self, offset_sec: float) -> None:
+        self._lyric_offset = max(-10.0, min(10.0, float(offset_sec)))
 
     def _update_visibility(self, is_active: bool) -> None:
         now = time.monotonic()
@@ -335,19 +340,21 @@ class LyricsController(QObject):
                 self.progress_updated.emit(-1.0, False)
                 self._start_fetch_thread(state, force_refresh=False)
             elif doc is not None and doc.lines:
-                idx = doc.get_line_index(state.position)
+                # 叠加用户歌词时间微调（正数=提前显示，负数=延后显示）
+                effective_pos = max(0.0, state.position + self._lyric_offset)
+                idx = doc.get_line_index(effective_pos)
                 first_vocal_idx = find_first_vocal_index(doc.lines)
                 first_vocal_ts = doc.lines[first_vocal_idx].time_sec
 
                 if idx < first_vocal_idx:
-                    remaining = first_vocal_ts - state.position
+                    remaining = first_vocal_ts - effective_pos
                     # 前奏很短时不强行闪圆点，直接展示歌名/歌手
                     if first_vocal_ts < INTRO_MIN_DURATION_SEC:
                         self._emit_lyrics(f"♪ {state.title}", state.artist)
                         self.interlude_updated.emit(-1.0, False)
                         self.progress_updated.emit(-1.0, False)
                     # 从头播放前 3.5s 先稳稳展示歌名/歌手；若用户拖动跳过前奏开头则直接进圆点
-                    elif state.position < INTRO_TITLE_HOLD_SEC:
+                    elif effective_pos < INTRO_TITLE_HOLD_SEC:
                         self._emit_lyrics(f"♪ {state.title}", state.artist)
                         self.interlude_updated.emit(-1.0, False)
                         self.progress_updated.emit(-1.0, False)
@@ -378,9 +385,9 @@ class LyricsController(QObject):
                         idx + 1 < len(doc.lines)
                         and gap >= INTERLUDE_MIN_GAP_SEC
                         and (next_ts - interlude_start) >= COUNTDOWN_SEC
-                        and state.position >= interlude_start
+                        and effective_pos >= interlude_start
                     ):
-                        interlude_prog = countdown_progress(next_ts - state.position)
+                        interlude_prog = countdown_progress(next_ts - effective_pos)
                         self._emit_lyrics("", "")
                         self.progress_updated.emit(-1.0, False)
                         self.interlude_updated.emit(interlude_prog, state.is_playing)
@@ -389,7 +396,7 @@ class LyricsController(QObject):
                         self._emit_lyrics(line.text, line.translation)
                         progress = max(
                             0.0,
-                            min(1.0, (state.position - line.time_sec) / effective_dur),
+                            min(1.0, (effective_pos - line.time_sec) / effective_dur),
                         )
                         self.progress_updated.emit(progress, state.is_playing)
             elif doc is not None and not doc.lines:
@@ -421,6 +428,7 @@ def main() -> int:
         apple_music_only=args.apple_only,
         enable_netease=not args.no_netease,
         auto_hide_delay=overlay.auto_hide_delay,
+        lyric_offset=overlay.lyric_offset,
     )
     overlay.action_llm.setEnabled(controller.translator.is_available)
     if controller.translator.is_available:
@@ -436,6 +444,7 @@ def main() -> int:
     overlay.llm_translate_requested.connect(controller.request_llm_translate)
     overlay.apple_only_toggled.connect(controller.set_apple_music_only)
     overlay.auto_hide_delay_changed.connect(controller.set_auto_hide_delay)
+    overlay.lyric_offset_changed.connect(controller.set_lyric_offset)
     overlay.quit_requested.connect(app.quit)
 
     app.aboutToQuit.connect(controller.stop)
