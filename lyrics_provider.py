@@ -218,25 +218,29 @@ def _score_generic(
     elif tt and (tt in ct or ct in tt):
         score += 25.0
 
+    dur_diff: Optional[float] = None
+    if duration > 0 and cand_duration > 0:
+        dur_diff = abs(cand_duration - duration)
+        if dur_diff <= 2.0:
+            score += 30.0
+        elif dur_diff <= 5.0:
+            score += 20.0
+        elif dur_diff <= 10.0:
+            score += 10.0
+        else:
+            score -= min(30.0, dur_diff)
+
     if ca and ta and ta not in ("未知歌手", "unknown artist", "unknown"):
         if ca == ta:
             score += 40.0
         elif ta in ca or ca in ta:
             score += 20.0
+        elif dur_diff is not None and dur_diff <= 5.0 and ct == tt:
+            # 标题完全相同且时长高度吻合，通常是中日英歌手译名差异（如 Miyuki Nakajima vs 中島みゆき）
+            score -= 15.0
         else:
-            # 歌手完全不匹配时重扣分，防止不同歌手的同名歌（如另一首 Monsoon）误匹配
+            # 歌手完全不匹配且时长也不吻合时重扣分，防止不同歌手同名歌误匹配
             score -= 35.0
-
-    if duration > 0 and cand_duration > 0:
-        diff = abs(cand_duration - duration)
-        if diff <= 2.0:
-            score += 30.0
-        elif diff <= 5.0:
-            score += 20.0
-        elif diff <= 10.0:
-            score += 10.0
-        else:
-            score -= min(30.0, diff)
     return score
 
 
