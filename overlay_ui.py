@@ -939,31 +939,26 @@ class LyricsOverlay(QWidget):
             else:
                 should_show = self._media_should_show
 
-        now = time.monotonic()
         if should_show:
+            self._fade_active = False
+            self._fade_target = 1.0
+            self.setWindowOpacity(1.0)
             if not self.isVisible():
-                self.setWindowOpacity(0.0)
                 self.show()
                 QTimer.singleShot(
                     30, lambda: _set_windows_click_through(int(self.winId()), self._locked)
                 )
-            if self._fade_target < 0.999 or self.windowOpacity() < 0.99:
-                self._fade_from = self.windowOpacity()
-                self._fade_target = 1.0
-                self._fade_duration = 0.20
-                self._fade_anim_start = now
-                self._fade_active = True
+            self.update()
         else:
             if not self.isVisible():
                 return
             self._hovered = False
             self.toolbar.setVisible(False)
-            if self._fade_target > 0.001 or not self._fade_active:
-                self._fade_from = self.windowOpacity()
-                self._fade_target = 0.0
-                self._fade_duration = 0.28
-                self._fade_anim_start = now
-                self._fade_active = True
+            self._fade_from = self.windowOpacity()
+            self._fade_target = 0.0
+            self._fade_duration = 0.25
+            self._fade_anim_start = time.monotonic()
+            self._fade_active = True
 
     def set_locked(
         self,
